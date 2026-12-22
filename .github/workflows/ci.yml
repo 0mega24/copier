@@ -21,8 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [check, audit, check nix]
+        target: [check, check nix, audit]
     name: make ${{ matrix.target }}
+    # audit can turn red without a change here, for example until nixpkgs has a new Go. It shows, but
+    # does not block.
+    continue-on-error: ${{ matrix.target == 'audit' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
