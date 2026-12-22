@@ -30,8 +30,6 @@
             go
             golangci-lint
             govulncheck
-            python3
-            ruff
             typos
             nixfmt
             statix
@@ -39,23 +37,16 @@
             actionlint
             zizmor
           ];
-          LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.wayland ];
         };
-        # Apart from the default shell, because GTK is large and only `make test x11` needs it.
-        x11 = pkgs.mkShell {
+        # Apart from the default shell: only the desktop tests need a compositor.
+        desktop = pkgs.mkShell {
           packages = with pkgs; [
             go
-            python3
+            labwc
+            wl-clipboard
+            xclip
             xvfb-run
           ];
-          LD_LIBRARY_PATH = lib.makeLibraryPath (
-            with pkgs;
-            [
-              gtk3
-              glib
-              libx11
-            ]
-          );
         };
       });
 

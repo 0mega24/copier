@@ -1,566 +1,284 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
+	"regexp"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
-//go:embed native_clipboard.py
-var nativeHelper string
+const (
+	// offerMIME marks a clipboard that copier owns; its content is the offer. The name has no
+	// "json" in it: wl-paste would take it for text then, and paste it instead of the real copy.
+	offerMIME = "application/vnd.copier.offer"
 
-//go:embed wayland_clipboard.py
-var waylandHelper string
+	// privateMIME is what password managers put on the clipboard to keep a copy out of managers.
+	privateMIME = "x-kde-passwordManagerHint"
 
-//go:embed protocols/wlr-data-control.xml
-var wlrProtocol string
+	readTimeout = 8 * time.Second
+)
 
-//go:embed protocols/ext-data-control.xml
-var extProtocol string
-
-type Clipboard interface {
-	ReadPacket(context.Context) (Packet, error)
-	WritePacket(context.Context, Packet) error
-}
-type NativeClipboard struct {
-	Backend, Selection, FileDir string
-	Client                      *Client
-
-	mu              sync.Mutex
-	watching, stale bool
-	cached          Packet
+// display is the clipboard of one running desktop. wayland.go and x11.go implement it.
+type display interface {
+	// types lists the formats of the current copy. serial changes with every new copy.
+	types(ctx context.Context) (names []string, serial int, err error)
+	read(name string, limit int) ([]byte, error)
+	// own offers a copy, reports ready, and returns when another program copies something.
+	own(ctx context.Context, names []string, data func(name string) ([]byte, error), ready func()) error
+	// watch calls changed for the current copy and every new one, until the desktop ends.
+	watch(ctx context.Context, changed func()) error
+	close()
 }
 
-func nativeClipboard(backend, selection string) (*NativeClipboard, error) {
+func openDisplay(selection string) (display, error) {
 	if selection != "clipboard" && selection != "primary" {
-		return nil, fmt.Errorf("selection must be clipboard or primary")
+		return nil, fmt.Errorf("the selection is clipboard or primary")
 	}
-	if backend == "auto" {
-		if os.Getenv("WAYLAND_DISPLAY") != "" {
-			backend = "wayland"
-		} else if os.Getenv("DISPLAY") != "" {
-			backend = "x11"
-		} else {
-			return nil, fmt.Errorf("no desktop display; use copy/paste over SSH without desktop flags")
+	hasX11 := os.Getenv("DISPLAY") != ""
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		d, err := openWayland(selection == "primary")
+		// GNOME has no data-control. Its Xwayland gives X11 programs the same clipboard.
+		if err == nil {
+			return d, nil
+		}
+		if !errors.Is(err, errNoDataControl) || !hasX11 {
+			return nil, err
 		}
 	}
-	if backend != "wayland" && backend != "x11" {
-		return nil, fmt.Errorf("backend must be auto, wayland or x11")
+	if hasX11 {
+		return openX11(selection)
 	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		return nil, fmt.Errorf("native clipboard requires Python3 and GTK3 runtime libraries")
-	}
-	return &NativeClipboard{Backend: backend, Selection: selection}, nil
+	return nil, fmt.Errorf("no desktop here: WAYLAND_DISPLAY and DISPLAY are not set")
 }
 
-type boundedBuffer struct {
-	bytes.Buffer
-	max int
+// Desktop is the clipboard of this machine's desktop.
+type Desktop struct {
+	client    *Client
+	selection string
+	mountDir  string
 }
 
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > b.max {
-		return 0, fmt.Errorf("clipboard exceeds %d bytes", b.max)
-	}
-	return b.Buffer.Write(p)
-}
-
-func (c *NativeClipboard) command(ctx context.Context, mode string) *exec.Cmd {
-	xml, _ := json.Marshal([]string{wlrProtocol, extProtocol})
-	code := "PROTOCOL_XMLS = " + string(xml) + "\n" + waylandHelper + "\n" + nativeHelper
-	cmd := exec.CommandContext(ctx, "python3", "-c", code, mode, c.Selection)
-	backend := "x11"
-	if c.Backend == "wayland" {
-		backend = "wayland"
-	}
-	cmd.Env = append(os.Environ(), "GDK_BACKEND="+backend)
-	return cmd
-}
-
-func (c *NativeClipboard) ReadRawPacket(ctx context.Context) (Packet, error) {
-	return c.readNative(ctx, "read")
-}
-
-func (c *NativeClipboard) ReadForCopy(ctx context.Context) (Packet, error) {
-	return c.readNative(ctx, "read-publish")
-}
-
-func (c *NativeClipboard) readNative(ctx context.Context, mode string) (Packet, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := c.command(ctx, mode)
-	out := &boundedBuffer{max: 46 << 20}
-	var diagnostic bytes.Buffer
-	cmd.Stdout = out
-	cmd.Stderr = &diagnostic
-	if err := cmd.Run(); err != nil {
-		return Packet{}, fmt.Errorf("native read: %w: %s", err, diagnostic.String())
-	}
-	var packet Packet
-	if err := json.Unmarshal(out.Bytes(), &packet); err != nil {
-		return packet, err
-	}
-	if len(packet.Formats) > 0 {
-		packet.Data = packet.Formats[packet.MIME].Data
-	}
-	if !packet.valid() {
-		return packet, fmt.Errorf("invalid native bundle")
-	}
-	return packet, nil
-}
-
-// ReadPacket returns the last copy without a new read while watch reports no change.
-func (c *NativeClipboard) ReadPacket(ctx context.Context) (Packet, error) {
-	c.mu.Lock()
-	if c.watching && !c.stale {
-		defer c.mu.Unlock()
-		return c.cached, nil
-	}
-	c.stale = false
-	c.mu.Unlock()
-	packet, err := c.ReadRawPacket(ctx)
-	if err == nil {
-		packet, err = announcePacket(ctx, packet)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// Read returns the current copy as an offer. A private copy needs allowPrivate.
+func (d Desktop) read(ctx context.Context, allowPrivate bool) (Offer, error) {
+	screen, err := openDisplay(d.selection)
 	if err != nil {
-		c.stale = true
-		return Packet{}, err
+		return Offer{}, err
 	}
-	c.cached = packet
-	return packet, nil
-}
-
-func (c *NativeClipboard) setWatch(watching bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.watching, c.stale = watching, true
-}
-
-// watch keeps one helper that prints a line for each clipboard change, so an idle desktop does
-// not start Python for every poll. While it is down, ReadPacket reads every time.
-func (c *NativeClipboard) watch(ctx context.Context) {
-	for ctx.Err() == nil {
-		err := c.watchOnce(ctx)
-		c.setWatch(false)
-		if ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "clipboard watch stopped, trying again:", err)
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(5 * time.Second):
-		}
-	}
-}
-
-func (c *NativeClipboard) watchOnce(ctx context.Context) error {
-	cmd := c.command(ctx, "watch")
-	cmd.Stderr = os.Stderr
-	out, err := cmd.StdoutPipe()
+	defer screen.close()
+	names, serial, err := screen.types(ctx)
 	if err != nil {
-		return err
+		return Offer{}, err
 	}
-	if err = cmd.Start(); err != nil {
-		return err
+	if slices.Contains(names, privateMIME) && !allowPrivate {
+		return Offer{}, errNotShared
 	}
-	lines := bufio.NewScanner(out)
-	for lines.Scan() {
-		c.setWatch(true)
-	}
-	return cmd.Wait()
-}
-
-func (c *NativeClipboard) WritePacket(ctx context.Context, packet Packet) error {
-	return c.writeNative(ctx, packet, false)
-}
-
-func (c *NativeClipboard) WriteLocalPacket(ctx context.Context, packet Packet) error {
-	return c.writeNative(ctx, packet, true)
-}
-
-func (c *NativeClipboard) writeNative(ctx context.Context, packet Packet, private bool) error {
-	if !packet.valid() {
-		return fmt.Errorf("invalid clipboard bundle")
-	}
-	prepared, err := c.PreparePacket(ctx, packet)
-	if err != nil {
-		return err
-	}
-	packet = prepared
-	if private {
-		if len(packet.Formats) == 0 {
-			packet = desktopProjection(packet)
-		}
-		packet.Formats[localOnlyMIME] = Format{Data: []byte(newID()), Type: localOnlyMIME, Bits: 8}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	var value any = packet
-	if marker, ok := packet.Formats[offerMIME]; ok {
-		offer, err := packetOffer(Packet{MIME: offerMIME, Data: marker.Data})
+	if slices.Contains(names, offerMIME) {
+		// Do not read the other formats: that would download a copy from another machine.
+		b, err := screen.read(offerMIME, maxManifest)
 		if err != nil {
+			return Offer{}, err
+		}
+		var offer Offer
+		return offer, errors.Join(json.Unmarshal(b, &offer), offer.check())
+	}
+	formats := map[string][]byte{}
+	left := maxClip
+	for _, name := range worthCopying(names) {
+		b, err := screen.read(name, left)
+		if errors.Is(err, errOtherType) {
+			continue
+		}
+		if err != nil {
+			return Offer{}, fmt.Errorf("could not read %s from the clipboard: %w", name, err)
+		}
+		formats[name] = b
+		left -= len(b)
+	}
+	if _, now, err := screen.types(ctx); err != nil || now != serial {
+		return Offer{}, errors.Join(err, fmt.Errorf("the clipboard changed during the read"))
+	}
+	if paths, err := copiedFiles(formats); err != nil || len(paths) > 0 {
+		if err != nil {
+			return Offer{}, err
+		}
+		return offerFiles(paths)
+	}
+	return offerFormats(formats)
+}
+
+func (d Desktop) Read(ctx context.Context) (Offer, error) { return d.read(ctx, false) }
+
+func (d Desktop) Prepare(offer Offer) error {
+	if offer.Kind != kindFiles {
+		return nil
+	}
+	_, err := d.client.localPaths(offer, d.mountDir)
+	return err
+}
+
+// Owner is the background process that answers other programs when they paste.
+type Owner struct {
+	Config    Config   `json:"config"`
+	Selection string   `json:"selection"`
+	Offer     Offer    `json:"offer"`
+	Paths     []string `json:"paths,omitempty"`
+	Private   bool     `json:"private,omitempty"`
+}
+
+func (d Desktop) Write(_ context.Context, offer Offer) error { return d.write(offer, false) }
+
+func (d Desktop) write(offer Offer, private bool) (err error) {
+	owner := Owner{Config: d.client.Config, Selection: d.selection, Offer: offer, Private: private}
+	if offer.Kind == kindFiles {
+		if owner.Paths, err = d.client.localPaths(offer, d.mountDir); err != nil {
 			return err
 		}
-		if offer.Kind == "clipboard" {
-			executable, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			client, err := c.offerClient()
-			if err != nil {
-				return err
-			}
-			value = map[string]any{"mime": packet.MIME, "data": packet.Data, "formats": packet.Formats, "lazy": map[string]any{"offer": offer, "executable": executable, "allow_http": client.allowHTTP}}
-		}
 	}
-	data, err := json.Marshal(value)
+	return d.client.background("own", owner)
+}
+
+func (o Owner) run(ctx context.Context, ready func()) error {
+	screen, err := openDisplay(o.Selection)
 	if err != nil {
 		return err
 	}
-	cmd := c.command(ctx, "write")
-	if c.Client != nil {
-		cmd.Env = append(cmd.Env, "COPIER_URL="+c.Client.config.URL, "COPIER_TOKEN="+c.Client.config.Token, "COPIER_BOARD="+c.Client.config.Board)
+	defer screen.close()
+	c, err := newClient(o.Config)
+	if err != nil {
+		c = &Client{Config: o.Config} // Enough for a copy of this machine.
 	}
-	cmd.Stdin = bytes.NewReader(data)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	defer func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.stale = true // The next read must see this write, also before the watch reports it.
-	}()
-	return cmd.Run()
-}
-
-func (c *NativeClipboard) PreparePacket(ctx context.Context, packet Packet) (Packet, error) {
-	if packet.MIME == offerMIME {
-		o, err := packetOffer(packet)
-		if err != nil {
-			return Packet{}, err
+	manifest, err := json.Marshal(o.Offer)
+	if err != nil {
+		return err
+	}
+	// Two kinds of formats: small ones that are here already, and entries of the offer.
+	formats := map[string][]byte{offerMIME: manifest}
+	if o.Private {
+		formats[privateMIME] = []byte("secret")
+	}
+	entries := map[string]int{}
+	if o.Offer.Kind == kindFiles {
+		addFileFormats(formats, o.Paths)
+	} else {
+		for i, e := range o.Offer.Entries {
+			entries[e.Name] = i
 		}
-		client, err := c.offerClient()
-		if err != nil {
-			return Packet{}, err
-		}
-		var prepared Packet
-		if o.Kind == "files" {
-			paths, err := client.lazyOfferPaths(ctx, o, c.FileDir)
-			if err != nil {
-				return Packet{}, err
-			}
-			prepared = nativeFilePacket(paths)
-		} else {
-			prepared = Packet{MIME: o.MIME, Data: []byte{}, Formats: map[string]Format{}}
-			for _, e := range o.Entries {
-				prepared.Formats[e.Name] = Format{Data: []byte{}, Type: e.Type, Bits: e.Bits}
+		if first := o.Offer.Entries[0].Name; strings.HasPrefix(first, "text/plain") {
+			// Programs ask for text by several names.
+			for _, name := range []string{"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"} {
+				if _, ok := entries[name]; !ok {
+					entries[name] = 0
+				}
 			}
 		}
-		prepared.Formats[offerMIME] = Format{Data: packet.Data, Type: offerMIME, Bits: 8}
-		return prepared, nil
 	}
-	return packet, nil
+	names := byPreference(entries)
+	names = append(names, byPreference(formats)...)
+	return screen.own(ctx, names, func(name string) ([]byte, error) {
+		if data, ok := formats[name]; ok {
+			return data, nil
+		}
+		entry, ok := entries[name]
+		if !ok {
+			return nil, fmt.Errorf("a program asked for unknown format %q", name)
+		}
+		var data bytes.Buffer
+		err := c.write(ctx, &data, o.Offer, entry)
+		return data.Bytes(), err
+	}, ready)
 }
 
-func (c *NativeClipboard) offerClient() (*Client, error) {
-	if c.Client != nil {
-		return c.Client, nil
-	}
-	config, err := readConfig()
-	if err != nil {
-		return nil, err
-	}
-	client, err := newClient(config, false)
-	if err != nil {
-		return &Client{}, nil
-	}
-	return client, nil
-}
+var preferred = []string{"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "text/html", "text/uri-list"}
 
-func prepareClipboardWrite(ctx context.Context, cb Clipboard, packet Packet) (Packet, error) {
-	if preparer, ok := cb.(interface {
-		PreparePacket(context.Context, Packet) (Packet, error)
-	}); ok {
-		return preparer.PreparePacket(ctx, packet)
+// byPreference puts useful formats first and copier's own last: some programs take the first one.
+func byPreference[V any](formats map[string]V) []string {
+	rank := func(name string) int {
+		if i := slices.Index(preferred, name); i >= 0 {
+			return i
+		}
+		if name == offerMIME || name == privateMIME {
+			return len(preferred) + 1
+		}
+		return len(preferred)
 	}
-	return packet, nil
-}
-
-func packetTypes(p Packet) []string {
-	if len(p.Formats) == 0 {
-		return []string{p.MIME}
+	names := make([]string, 0, len(formats))
+	for name := range formats {
+		names = append(names, name)
 	}
-	names := make([]string, 0, len(p.Formats))
-	for n := range p.Formats {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	slices.SortFunc(names, func(a, b string) int {
+		if n := rank(a) - rank(b); n != 0 {
+			return n
+		}
+		return strings.Compare(a, b)
+	})
 	return names
 }
 
-// Match the representations and preferred target produced by the native owner,
-// so aliases added for plain CLI text do not get copied back as a new event.
-func desktopProjection(p Packet) Packet {
-	if p.MIME == offerMIME {
-		return p
-	}
-	if len(p.Formats) == 0 {
-		p.Formats = map[string]Format{p.MIME: {Data: p.Data, Type: p.MIME, Bits: 8}}
-		if strings.HasPrefix(p.MIME, "text/plain") {
-			for _, name := range []string{"UTF8_STRING", "text/plain;charset=utf-8", "text/plain"} {
-				p.Formats[name] = Format{Data: p.Data, Type: name, Bits: 8}
-			}
+var rawImage = regexp.MustCompile(`(?i)^image/.*(bmp|tiff|ico|win-bitmap|portable)`)
+
+// worthCopying leaves out raw versions of a picture that is also there as PNG. They can be 30
+// times larger. It also leaves out the entries of X11 that are not data.
+func worthCopying(names []string) []string {
+	hasPNG := slices.Contains(names, "image/png")
+	var keep []string
+	for _, name := range names {
+		switch name {
+		case "TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "DELETE", "COMPOUND_TEXT", "TEXT", privateMIME:
+			continue
 		}
-	}
-	names := packetTypes(p)
-	preferred := names[0]
-	for _, name := range []string{"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "text/html"} {
-		if _, ok := p.Formats[name]; ok {
-			preferred = name
-			break
+		if hasPNG && rawImage.MatchString(name) || slices.Contains(keep, name) {
+			continue
 		}
+		keep = append(keep, name)
 	}
-	p.MIME = preferred
-	p.Data = p.Formats[preferred].Data
-	return p
+	return keep
 }
 
-type SyncState struct {
-	Epoch    string `json:"epoch"`
-	Ready    bool   `json:"ready"`
-	Revision uint64 `json:"revision"`
-	Last     Packet `json:"last"`
-	Pending  *Write `json:"pending,omitempty"`
-}
-type Syncer struct {
-	client    *Client
-	clipboard Clipboard
-	path      string
-	state     SyncState
-	problem   string
+// addFileFormats adds the formats of the GNOME, KDE and other file managers.
+func addFileFormats(formats map[string][]byte, paths []string) {
+	var uris []string
+	for _, name := range paths {
+		uris = append(uris, (&url.URL{Scheme: "file", Path: name}).String())
+	}
+	list := []byte(strings.Join(uris, "\r\n") + "\r\n")
+	formats["text/uri-list"] = list
+	formats["application/x-kde4-urilist"] = list
+	formats["application/x-kde-cutselection"] = []byte("0") // 0 is a copy, 1 is a cut.
+	formats["x-special/gnome-copied-files"] = []byte("copy\n" + strings.Join(uris, "\n"))
 }
 
-func syncPath(c *Client, backend, selection string) string {
-	return filepath.Join(stateDir(), "sync-"+digest([]byte(c.config.URL + "\n" + c.config.Board + "\n" + backend + "\n" + selection))[:20]+".json")
-}
-func (s *Syncer) save() error { return saveJSON(s.path, s.state) }
-
-// readLocal returns the desktop copy and if it may be shared. An empty, private or unreadable
-// clipboard is not shared, and it does not stop copies from other machines.
-func (s *Syncer) readLocal(ctx context.Context) (Packet, bool) {
-	local, err := s.clipboard.ReadPacket(ctx)
-	if err != nil {
-		if s.problem != err.Error() && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "this copy is not shared: %v\n", err)
+// copiedFiles returns the files that a file manager copied. Text that looks like a path is only
+// text: it must never give access to the file.
+func copiedFiles(formats map[string][]byte) ([]string, error) {
+	text, fromFileManager := formats["x-special/gnome-copied-files"]
+	if fromFileManager {
+		_, text, _ = bytes.Cut(text, []byte("\n")) // The first line is "copy" or "cut".
+	} else {
+		text = formats["text/uri-list"]
+	}
+	var paths []string
+	for line := range strings.Lines(string(text)) {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
-		s.problem = err.Error()
-		return Packet{MIME: localOnlyMIME, Data: []byte(s.problem)}, false
-	}
-	s.problem = ""
-	return local, local.MIME != localOnlyMIME && local.size() > 0
-}
-
-// adopt records a revision that the relay and the desktop both hold.
-func (s *Syncer) adopt(revision uint64, packet Packet) error {
-	s.state.Revision = revision
-	s.state.Last = packet
-	s.state.Pending = nil
-	return s.save()
-}
-
-func (s *Syncer) step(ctx context.Context) error {
-	local, share := s.readLocal(ctx)
-	if !s.state.Ready {
-		remote, err := s.client.get(ctx, 0)
-		if err != nil {
-			return err
+		u, err := url.Parse(line)
+		if err == nil && u.Scheme != "file" && !fromFileManager {
+			return nil, nil // Browsers use the same format for links.
 		}
-		// First start observes both sides, without publishing or replacing an old
-		// desktop clipboard. Only subsequent local changes are automatically sent.
-		s.state = SyncState{Epoch: remote.Epoch, Ready: true, Revision: remote.Revision, Last: local}
-		return s.save()
-	}
-	if share && s.state.Pending == nil && !equalPackets(local, s.state.Last) {
-		s.state.Pending = &Write{Epoch: s.state.Epoch, ID: newID(), Base: s.state.Revision, Origin: origin(), MIME: local.MIME, Data: local.Data, Formats: local.Formats}
-		if err := s.save(); err != nil {
-			return err
+		if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") ||
+			u.RawQuery != "" || u.Fragment != "" || !filepath.IsAbs(u.Path) || strings.Contains(u.Path, "\x00") {
+			return nil, fmt.Errorf("the clipboard has a file that is not on this machine")
 		}
+		paths = append(paths, filepath.Clean(u.Path))
 	}
-	if s.state.Pending != nil {
-		// A prior attempt to persist may have failed while the pending operation
-		// remained in memory. Never send until this snapshot is durably saved.
-		if err := s.save(); err != nil {
-			return err
-		}
-		pending := *s.state.Pending
-		remote, err := s.client.put(ctx, pending)
-		var conflict *Conflict
-		if errors.As(err, &conflict) && conflict.Current.Epoch == s.state.Epoch {
-			current := conflict.Current
-			if equalPackets(pending.packet(), desktopProjection(current.packet())) {
-				return s.adopt(current.Revision, pending.packet()) // A local CLI copy got there first.
-			}
-			// The newest copy wins. The other one stays in the relay's history.
-			s.state.Pending.ID = newID()
-			s.state.Pending.Base = current.Revision
-			return s.save()
-		}
-		if err != nil {
-			return err
-		}
-		if _, err = s.client.deliver(ctx, pending.packet()); err != nil {
-			fmt.Fprintln(os.Stderr, "the relay does not have the bytes yet:", err)
-		}
-		if err := s.adopt(remote.Revision, pending.packet()); err != nil {
-			return err
-		}
-		// Sample again on the next iteration, because the desktop could have changed
-		// while the queued operation was in flight.
-		return nil
-	}
-	remote, err := s.client.get(ctx, 0)
-	if err != nil {
-		return err
-	}
-	if remote.Epoch != s.state.Epoch {
-		return fmt.Errorf("relay database changed; use a new board/state after preserving local content")
-	}
-	if remote.Revision < s.state.Revision {
-		return fmt.Errorf("relay revision went backwards; restore the original database or use a new board")
-	}
-	if remote.Revision == s.state.Revision {
-		return nil
-	}
-	// Mount file offers before the final clipboard recheck, so a slow mount does not extend
-	// the desktop ownership race window.
-	pastePacket, err := prepareClipboardWrite(ctx, s.clipboard, remote.packet())
-	if err != nil {
-		return err
-	}
-	// Recheck after network I/O. If an application copied something during the
-	// fetch, keep that local copy and let the next iteration attempt its CAS write.
-	if now, _ := s.readLocal(ctx); !equalPackets(local, now) {
-		return nil
-	}
-	if err = s.clipboard.WritePacket(ctx, pastePacket); err != nil {
-		return err
-	}
-	return s.adopt(remote.Revision, desktopProjection(remote.packet()))
-}
-
-func runSync(ctx context.Context, c *Client, cb Clipboard, path string, interval time.Duration, resolve string) error {
-	lock, err := lockFile(path + ".lock")
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	s := &Syncer{client: c, clipboard: cb, path: path}
-	if err = loadJSON(path, &s.state); err != nil && !isNotExist(err) {
-		return err
-	}
-	if resolve != "" {
-		if resolve != "local" && resolve != "remote" {
-			return fmt.Errorf("resolve must be local or remote")
-		}
-		if s.state.Pending == nil {
-			return fmt.Errorf("no pending conflict to resolve in %s", path)
-		}
-		remote, err := c.get(ctx, 0)
-		if err != nil {
-			return err
-		}
-		if resolve == "local" {
-			s.state.Pending.ID = newID()
-			s.state.Pending.Base = remote.Revision
-			s.state.Pending.Epoch = remote.Epoch
-			s.state.Epoch = remote.Epoch
-		} else {
-			// Explicit resolution allows replacement; archive the pending local content.
-			archive := filepath.Join(stateDir(), "pending", s.state.Pending.ID+".json")
-			if err = saveJSON(archive, Pending{c.config.URL, c.config.Board, *s.state.Pending}); err != nil {
-				return err
-			}
-			pastePacket, err := prepareClipboardWrite(ctx, cb, remote.packet())
-			if err != nil {
-				return err
-			}
-			local, err := cb.ReadPacket(ctx)
-			if err != nil {
-				return err
-			}
-			if !equalPackets(local, s.state.Pending.packet()) {
-				return fmt.Errorf("desktop changed since conflict; save it with copy --from-clipboard before resolving remote")
-			}
-			if remote.Revision > 0 {
-				if err = cb.WritePacket(ctx, pastePacket); err != nil {
-					return err
-				}
-			}
-			s.state.Pending = nil
-			s.state.Revision = remote.Revision
-			s.state.Last = desktopProjection(remote.packet())
-			s.state.Epoch = remote.Epoch
-		}
-		if err = s.save(); err != nil {
-			return err
-		}
-	}
-	if native, ok := cb.(*NativeClipboard); ok {
-		go native.watch(ctx)
-	}
-	clean := time.NewTicker(cleanInterval)
-	defer clean.Stop()
-	fmt.Fprintf(os.Stderr, "sync active; durable state: %s\n", path)
-	for {
-		err = s.step(ctx)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
-			var conflict *Conflict
-			var api *APIError
-			if errors.As(err, &conflict) {
-				return fmt.Errorf("%w; local content retained in %s; restart sync with --resolve local or --resolve remote", err, path)
-			}
-			if errors.As(err, &api) && api.Status < 500 && api.Status != 429 {
-				return err
-			}
-			// Retry transient outages without discarding the durable pending operation.
-			fmt.Fprintf(os.Stderr, "sync waiting: %v\n", err)
-		}
-		delay := interval
-		if (err != nil || s.problem != "") && delay < 2*time.Second {
-			delay = 2 * time.Second
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-clean.C:
-			cleanState()
-		case <-time.After(delay):
-		}
-	}
-}
-
-func readContent(r io.Reader) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, maxClip+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxClip {
-		return nil, fmt.Errorf("content exceeds 32 MiB")
-	}
-	return b, nil
+	return paths, nil
 }

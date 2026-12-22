@@ -26,10 +26,11 @@ ARGS ?=
 NIX_FILES = git ls-files -z '*.nix'
 # Tests must never reach the clipboard of the desktop they run on.
 NO_DESKTOP = env -u DISPLAY -u WAYLAND_DISPLAY
+DESKTOP_TEST = go test -race -count=1 -timeout 60s -run ^TestDesktop .
 
 # `make <verb> <noun>`, for example `make check full`: names have no - or _. A verb runs the target
 # <verb>/<noun>; the noun alone does nothing.
-NOUNS = format full nix actions go cli wayland x11 python
+NOUNS = format full nix actions go wayland x11
 NOUN := $(firstword $(filter $(NOUNS),$(MAKECMDGOALS)))
 .PHONY: $(NOUNS)
 $(NOUNS): ; @:
@@ -56,7 +57,7 @@ clean: ## Remove build output
 	rm -rf copier result result-*
 
 ##@ Quality
-.PHONY: fmt check/format typos lint lint/go lint/python lint/nix lint/actions
+.PHONY: fmt check/format typos lint lint/go lint/nix lint/actions
 fmt: ## Format Go and Nix files
 	$(DEV) golangci-lint fmt
 	$(NIX_FILES) | xargs -0r $(DEV) nixfmt
@@ -69,16 +70,13 @@ typos: ## Spelling
 	$(DEV) typos
 
 ifeq ($(NOUN),)
-lint: lint/go lint/python lint/nix lint/actions ## All linters
+lint: lint/go lint/nix lint/actions ## All linters
 else
 lint: lint/$(NOUN)
 endif
 
 lint/go: ## golangci-lint
 	$(DEV) golangci-lint run ./...
-
-lint/python: ## ruff
-	$(DEV) ruff check --no-cache .
 
 lint/nix: ## statix (anti-patterns) and deadnix (unused code)
 	$(DEV) statix check .
@@ -89,24 +87,21 @@ lint/actions: ## actionlint (syntax) and zizmor (security) on the workflows
 	$(DEV) zizmor --offline --quiet .github/workflows
 
 ##@ Tests
-.PHONY: test test/go test/cli test/wayland test/x11
+.PHONY: test test/go test/wayland test/x11
 ifeq ($(NOUN),)
-test: test/go test/cli test/wayland ## Fast tests
+test: test/go test/wayland test/x11 ## All tests
 else
 test: test/$(NOUN)
 endif
 
-test/go: ## Relay, sync and transfer tests with the race detector
+test/go: ## Everything that needs no desktop, with the race detector
 	$(DEV) $(NO_DESKTOP) go test -race -timeout 90s ./...
 
-test/cli: ## The real binary, relay and FUSE mounts, end to end
-	$(DEV) $(NO_DESKTOP) python3 -m unittest discover -s tests -p 'test_cli.py'
+test/wayland: ## The clipboard with wl-copy and wl-paste, on a labwc desktop that nobody sees
+	$(NO_DESKTOP) COPIER_TEST_DESKTOP=wayland nix develop .#desktop -c $(DESKTOP_TEST)
 
-test/wayland: ## The clipboard helper against a fake compositor
-	$(DEV) $(NO_DESKTOP) python3 -m unittest discover -s tests -p 'test_wayland_protocol.py'
-
-test/x11: ## The clipboard helper with GTK in a virtual X11 display
-	nix develop .#x11 -c $(NO_DESKTOP) COPIER_NATIVE_TEST=1 xvfb-run -a go test -run TestNativeX11 -count=1 .
+test/x11: ## The clipboard with xclip, on a virtual X11 display
+	$(NO_DESKTOP) COPIER_TEST_DESKTOP=x11 nix develop .#desktop -c xvfb-run -a $(DESKTOP_TEST)
 
 ##@ Demo
 .PHONY: demo
@@ -130,15 +125,15 @@ quick: check/format typos ## No-compile checks
 ifeq ($(NOUN),)
 check: ## Merge gate: quick, then everything else in parallel
 	$(MAKE) quick
-	$(MAKE) -j4 --output-sync=target lint/go lint/python lint/nix lint/actions test/go test/cli test/wayland build
+	$(MAKE) -j4 --output-sync=target lint/go lint/nix lint/actions test/go test/wayland test/x11 build
 else
 check: check/$(NOUN)
 endif
 
 # A sub-make runs the gate: a `check` prerequisite would loop back to check/full.
-check/full: ## check plus the X11, vulnerability and package checks
+check/full: ## check plus the vulnerability and package checks
 	$(MAKE) check
-	$(MAKE) -j3 --output-sync=target test/x11 audit check/nix
+	$(MAKE) -j2 --output-sync=target audit check/nix
 
 check/nix: ## Build the Nix package and run its tests
 	nix flake check -L
@@ -146,7 +141,6 @@ check/nix: ## Build the Nix package and run its tests
 fix: ## Apply every automatic fix
 	$(DEV) golangci-lint run --fix ./...
 	$(DEV) golangci-lint fmt
-	$(DEV) ruff check --no-cache --fix .
 	$(DEV) statix fix .
 	$(DEV) deadnix --edit .
 	$(NIX_FILES) | xargs -0r $(DEV) nixfmt

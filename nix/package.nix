@@ -1,11 +1,6 @@
 {
   lib,
   buildGoModule,
-  makeWrapper,
-  python3,
-  wayland,
-  gtk3,
-  glib,
   version,
 }:
 buildGoModule {
@@ -15,30 +10,16 @@ buildGoModule {
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      (lib.fileset.fileFilter (file: file.hasExt "go" || file.hasExt "py") ../.)
+      (lib.fileset.fileFilter (file: file.hasExt "go") ../.)
       ../go.mod
       ../go.sum
-      ../protocols
     ];
   };
-  vendorHash = "sha256-DLY5UEeBZN/fz+qDZ+Nni9DyzIayMP5rAjQJPyK1yQc=";
+  vendorHash = "sha256-y0BjvGxTVYyHzOcTJ5sIoSqIgJxaeVXZDzMWdIS2OYw=";
   subPackages = [ "." ];
+  env.CGO_ENABLED = 0;
 
-  # The desktop helper is Python and loads these libraries by name.
-  # fusermount3 must be setuid, so it comes from the system.
-  nativeBuildInputs = [ makeWrapper ];
-  postInstall = ''
-    wrapProgram $out/bin/copier \
-      --suffix PATH : ${lib.makeBinPath [ python3 ]} \
-      --suffix LD_LIBRARY_PATH : ${
-        lib.makeLibraryPath [
-          wayland
-          gtk3
-          glib
-        ]
-      }
-  '';
-
+  # Mounted files need fusermount3. It must be setuid, so it comes from the system.
   meta = {
     description = "One clipboard for your desktops, servers and agents";
     homepage = "https://github.com/0mega24/copier";

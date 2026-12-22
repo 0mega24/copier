@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [check, test x11, audit, check nix]
+        target: [check, audit, check nix]
     name: make ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

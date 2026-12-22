@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -20,119 +23,73 @@ import (
 )
 
 const (
-	maxClip      = 32 << 20
 	historyLimit = 100
-	historyBytes = 128 << 20
+	maxBoards    = 32
 	minToken     = 16
 	maxNote      = 500
+	maxManifest  = 2 << 20
+	hashHeader   = "X-Chunk-SHA256"
+
+	// longPoll stays below the client's request timeout.
+	longPoll = 5 * time.Second
 )
 
-// longPoll stays below the client's 10 s request timeout.
-const longPoll = 5 * time.Second
+var namePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
-type Format struct {
-	Data []byte `json:"data"`
-	Type string `json:"type"`
-	Bits int    `json:"bits"`
-}
-type Packet struct {
-	MIME    string            `json:"mime"`
-	Data    []byte            `json:"data"`
-	Formats map[string]Format `json:"formats,omitempty"`
-}
-
-// Data repeats the default format, so it counts only when there is no format list.
-func (p Packet) size() int {
-	if len(p.Formats) == 0 {
-		return len(p.Data)
-	}
-	n := 0
-	for _, f := range p.Formats {
-		n += len(f.Data)
-	}
-	return n
-}
-
-func (p Packet) valid() bool {
-	if p.MIME == "" || len(p.MIME) > 256 || strings.ContainsAny(p.MIME, "\x00\r\n") || p.size() > maxClip || len(p.Formats) > 128 {
-		return false
-	}
-	for name, f := range p.Formats {
-		if name == "" || len(name) > 256 || strings.ContainsAny(name+f.Type, "\x00\r\n") || len(f.Type) > 256 || f.Type == "" || (f.Bits != 8 && f.Bits != 16 && f.Bits != 32) || len(f.Data)%(f.Bits/8) != 0 {
-			return false
-		}
-	}
-	if len(p.Formats) > 0 {
-		f, ok := p.Formats[p.MIME]
-		if !ok || !equalBytes(f.Data, p.Data) {
-			return false
-		}
-	}
-	if p.MIME == offerMIME {
-		if len(p.Formats) != 0 {
-			return false
-		}
-		if _, err := packetOffer(p); err != nil {
-			return false
-		}
-	}
-	return true
-}
-func (c Clip) packet() Packet  { return Packet{c.MIME, c.Data, c.Formats} }
-func (w Write) packet() Packet { return Packet{w.MIME, w.Data, w.Formats} }
-func equalPackets(a, b Packet) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return equalBytes(x, y)
-}
-
+// Clip is one copy on a board. A client sends ID, Origin, Note and Offer; the relay adds the rest.
 type Clip struct {
-	Epoch    string            `json:"epoch"`
-	Revision uint64            `json:"revision"`
-	ID       string            `json:"id"`
-	Base     uint64            `json:"base"`
-	Origin   string            `json:"origin"`
-	Note     string            `json:"note,omitempty"`
-	MIME     string            `json:"mime"`
-	Data     []byte            `json:"data"`
-	Formats  map[string]Format `json:"formats,omitempty"`
-	Created  time.Time         `json:"created"`
+	ID       string    `json:"id"`
+	Origin   string    `json:"origin"`
+	Note     string    `json:"note,omitempty"`
+	Offer    Offer     `json:"offer"`
+	Epoch    string    `json:"epoch,omitempty"` // Names the database: revisions start again in a new one.
+	Revision uint64    `json:"revision"`
+	Created  time.Time `json:"created"`
 }
-type Write struct {
-	Epoch   string            `json:"epoch"`
-	ID      string            `json:"id"`
-	Base    uint64            `json:"base"`
-	Origin  string            `json:"origin"`
-	Note    string            `json:"note,omitempty"`
-	MIME    string            `json:"mime"`
-	Data    []byte            `json:"data"`
-	Formats map[string]Format `json:"formats,omitempty"`
+
+// check is for clips from the relay. An empty board has revision 0 and no offer.
+func (c Clip) check() error {
+	if c.Revision == 0 {
+		return nil
+	}
+	return c.Offer.check()
 }
-type Board struct {
-	Clips []Clip `json:"clips"`
-}
+
 type Database struct {
-	Epoch  string           `json:"epoch"`
-	Boards map[string]Board `json:"boards"`
+	Epoch  string            `json:"epoch"`
+	Boards map[string][]Clip `json:"boards"`
 }
+
 type Relay struct {
-	mu                     sync.Mutex
-	db                     Database
-	path                   string
-	grants                 []grant
-	chunkBytes, chunkQuota int64
-	lastChunkCleanup       time.Time
-	changed                chan struct{}
+	path   string
+	grants []grant
+	quota  int64
+
+	mu      sync.Mutex
+	db      Database
+	stored  int64 // Bytes of all chunks on disk.
+	jobs    map[Job]*jobState
+	changed chan struct{}
+	mux     http.ServeMux
+}
+
+type APIError struct {
+	Status  int    `json:"-"`
+	Message string `json:"error"`
+}
+
+func (e *APIError) Error() string { return fmt.Sprintf("relay: %s (HTTP %d)", e.Message, e.Status) }
+
+// tokenRefused tells a problem that only the user can solve from one that goes away.
+func tokenRefused(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && (api.Status == 401 || api.Status == 403)
 }
 
 // grant is one access token. No boards means every board.
 type grant struct {
 	hash   [sha256.Size]byte
 	boards []string
-}
-
-func (g grant) allows(board string) bool {
-	return len(g.boards) == 0 || slices.Contains(g.boards, board)
 }
 
 // parseGrants reads one "TOKEN [BOARD,BOARD...]" per line.
@@ -166,201 +123,192 @@ func parseGrants(text string) ([]grant, error) {
 	return grants, nil
 }
 
-func newRelay(path, tokens string) (*Relay, error) {
+func newRelay(path, tokens string, quota int64) (*Relay, error) {
 	grants, err := parseGrants(tokens)
 	if err != nil {
 		return nil, err
 	}
-	r := &Relay{path: path, grants: grants, db: Database{Boards: map[string]Board{}}, chunkQuota: 20 << 30, changed: make(chan struct{})}
-	if err := loadJSON(path, &r.db); err != nil && !errors.Is(err, io.EOF) && !isNotExist(err) {
-		return nil, err
+	s := &Relay{path: path, grants: grants, quota: quota, jobs: map[Job]*jobState{}, changed: make(chan struct{})}
+	if err = loadJSON(path, &s.db); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if r.db.Boards == nil {
-		r.db.Boards = map[string]Board{}
-	}
-	if r.db.Epoch == "" {
-		r.db.Epoch = newID()
-		if err := saveJSON(path, r.db); err != nil {
+	if s.db.Epoch == "" {
+		s.db = Database{Epoch: newID(), Boards: map[string][]Clip{}}
+		if err = saveJSON(path, s.db); err != nil {
 			return nil, err
 		}
 	}
-	if err := r.cleanChunksLocked(); err != nil {
-		return nil, err
-	}
-	return r, nil
+	s.handle("GET /v1/boards/{board}", s.getLatest)
+	s.handle("PUT /v1/boards/{board}", s.putClip)
+	s.handle("GET /v1/boards/{board}/history", s.getHistory)
+	s.handle("GET /v1/boards/{board}/jobs", s.getJobs)
+	s.handle("GET /v1/boards/{board}/chunks/{offer}/{entry}/{chunk}", s.getChunk)
+	s.handle("PUT /v1/boards/{board}/chunks/{offer}/{entry}/{chunk}", s.putChunk)
+	s.handle("DELETE /v1/boards/{board}/chunks/{offer}/{entry}/{chunk}", s.failChunk)
+	return s, s.clean()
 }
 
-func latest(b Board) Clip {
-	if len(b.Clips) == 0 {
-		return Clip{}
-	}
-	return b.Clips[len(b.Clips)-1]
-}
+func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
 
-var (
-	namePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-	idPattern   = regexp.MustCompile(`^[a-f0-9]{32}$`)
-)
-
-func respond(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+// handle checks the token and writes the result: bytes as they are, nil as 202, the rest as JSON.
+func (s *Relay) handle(pattern string, handler func(*http.Request, string) (any, error)) {
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		board := r.PathValue("board")
+		value, err := any(nil), s.authorize(r.Header.Get("Authorization"), board)
+		if err == nil {
+			value, err = handler(r, board)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if data, ok := value.([]byte); ok && err == nil {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set(hashHeader, digest(data))
+			_, _ = w.Write(data)
+			return
+		}
+		status := http.StatusOK
+		var api *APIError
+		switch {
+		case errors.As(err, &api):
+			status, value = api.Status, api
+		case err != nil:
+			fmt.Fprintln(os.Stderr, "copier: relay:", err)
+			status, value = 500, &APIError{Message: "the relay could not save or read its files"}
+		case value == nil:
+			status = http.StatusAccepted
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(value)
+	})
 }
 
 // authorize compares with every token, so the time does not tell which one matched.
-func (s *Relay) authorize(header string) (grant, bool) {
+func (s *Relay) authorize(header, board string) error {
 	token, ok := strings.CutPrefix(header, "Bearer ")
 	given := sha256.Sum256([]byte(token))
-	var match grant
-	found := false
-	for _, g := range s.grants {
-		if subtle.ConstantTimeCompare(given[:], g.hash[:]) == 1 {
-			match, found = g, true
+	var match *grant
+	for i := range s.grants {
+		if subtle.ConstantTimeCompare(given[:], s.grants[i].hash[:]) == 1 {
+			match = &s.grants[i]
 		}
 	}
-	return match, ok && found
+	switch {
+	case !ok || match == nil:
+		return &APIError{401, "wrong token"}
+	case !namePattern.MatchString(board):
+		return &APIError{404, "invalid board name"}
+	case len(match.boards) > 0 && !slices.Contains(match.boards, board):
+		return &APIError{403, "this token has no access to the board"}
+	}
+	return nil
 }
 
-// wakeLocked ends every long poll, so its caller looks again.
-func (s *Relay) wakeLocked() {
+func readBody(r *http.Request, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, limit))
+	if err != nil {
+		return nil, &APIError{400, "the request is too large or incomplete"}
+	}
+	return b, nil
+}
+
+// wake ends every long poll, so that it looks again. The caller holds the lock.
+func (s *Relay) wake() {
 	close(s.changed)
 	s.changed = make(chan struct{})
 }
 
-// waitLocked releases the lock until something changes or the long poll ends.
-func (s *Relay) waitLocked(ctx context.Context) {
-	changed := s.changed
-	s.mu.Unlock()
-	select {
-	case <-ctx.Done():
-	case <-time.After(longPoll):
-	case <-changed:
+// waitFor returns when ready is true or the long poll ends. The caller holds the lock, and ready
+// runs with the lock.
+func (s *Relay) waitFor(ctx context.Context, ready func() bool) {
+	ctx, cancel := context.WithTimeout(ctx, longPoll)
+	defer cancel()
+	for !ready() && ctx.Err() == nil {
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		s.mu.Lock()
 	}
-	s.mu.Lock()
 }
 
-func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	access, ok := s.authorize(r.Header.Get("Authorization"))
-	if !ok {
-		respond(w, 401, map[string]string{"error": "unauthorized"})
-		return
+// latest is the newest copy. An empty board gives revision 0, with the epoch.
+func (s *Relay) latest(board string) Clip {
+	clips := s.db.Boards[board]
+	if len(clips) == 0 {
+		return Clip{Epoch: s.db.Epoch}
 	}
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) > 2 && !access.allows(parts[2]) {
-		respond(w, 403, map[string]string{"error": "this token has no access to the board"})
-		return
+	return clips[len(clips)-1]
+}
+
+// getLatest with ?after=REVISION waits for a newer copy. With &epoch= it returns at once when the
+// relay has another database than the client knows.
+func (s *Relay) getLatest(r *http.Request, board string) (any, error) {
+	query := r.URL.Query()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if after, err := strconv.ParseUint(query.Get("after"), 10, 64); err == nil {
+		sameDatabase := query.Get("epoch") == "" || query.Get("epoch") == s.db.Epoch
+		s.waitFor(r.Context(), func() bool { return !sameDatabase || s.latest(board).Revision > after })
 	}
-	if s.handleChunks(w, r, parts) {
-		return
+	return s.latest(board), nil
+}
+
+func (s *Relay) getHistory(_ *http.Request, board string) (any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Clip{}, s.db.Boards[board]...), nil
+}
+
+func (s *Relay) putClip(r *http.Request, board string) (any, error) {
+	body, err := readBody(r, maxManifest)
+	if err != nil {
+		return nil, err
 	}
-	if len(parts) < 3 || len(parts) > 4 || parts[0] != "v1" || parts[1] != "boards" || !namePattern.MatchString(parts[2]) {
-		respond(w, 404, map[string]string{"error": "unknown endpoint"})
-		return
+	var clip Clip
+	if err = json.Unmarshal(body, &clip); err != nil {
+		return nil, &APIError{400, "invalid copy"}
 	}
-	name := parts[2]
-	if r.Method == "GET" {
-		s.mu.Lock()
-		if after, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64); err == nil && latest(s.db.Boards[name]).Revision <= after {
-			s.waitLocked(r.Context())
-		}
-		board := s.db.Boards[name]
-		epoch := s.db.Epoch
-		s.mu.Unlock()
-		if len(parts) == 3 {
-			current := latest(board)
-			current.Epoch = epoch
-			respond(w, 200, current)
-			return
-		}
-		if parts[3] == "history" {
-			respond(w, 200, board.Clips)
-			return
-		}
-		rev, err := strconv.ParseUint(parts[3], 10, 64)
-		if err == nil {
-			for _, c := range board.Clips {
-				if c.Revision == rev {
-					respond(w, 200, c)
-					return
-				}
-			}
-		}
-		respond(w, 404, map[string]string{"error": "revision not retained"})
-		return
+	if err = clip.Offer.check(); err != nil {
+		return nil, &APIError{400, err.Error()}
 	}
-	if r.Method != "PUT" || len(parts) != 3 {
-		respond(w, 405, map[string]string{"error": "method not allowed"})
-		return
+	if !idPattern.MatchString(clip.ID) || len(clip.Origin) > 128 || checkNote(clip.Note) != nil {
+		return nil, &APIError{400, "invalid copy"}
 	}
-	var req Write
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 46<<20))
-	dec.DisallowUnknownFields()
-	err := dec.Decode(&req)
-	if err == nil {
-		var extra any
-		if dec.Decode(&extra) != io.EOF {
-			err = fmt.Errorf("trailing JSON")
-		}
-	}
-	if err != nil || req.MIME == localOnlyMIME || !idPattern.MatchString(req.ID) || !req.packet().valid() || len(req.Origin) > 128 || len(req.Note) > maxNote || strings.ContainsFunc(req.Note, unicode.IsControl) {
-		respond(w, 400, map[string]string{"error": "invalid write (maximum bundle 32 MiB, 128 formats)"})
-		return
+	// An hour more, because the clocks of two machines differ.
+	if clip.Offer.Expires > time.Now().Add(offerLifetime+time.Hour).Unix() {
+		return nil, &APIError{400, "the copy expires too late; is the clock of this machine right?"}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	board := s.db.Boards[name]
-	if req.Epoch != s.db.Epoch {
-		current := latest(board)
-		current.Epoch = s.db.Epoch
-		respond(w, 409, current)
-		return
-	}
-	// Check idempotency before the base revision: a committed retry has an old base.
-	for _, c := range board.Clips {
-		if c.ID == req.ID {
-			if c.Base != req.Base || c.Origin != req.Origin || c.Note != req.Note || !equalPackets(c.packet(), req.packet()) {
-				respond(w, 422, map[string]string{"error": "request ID reused with different content"})
-				return
-			}
-			respond(w, 200, c)
-			return
+	clips := s.db.Boards[board]
+	for _, old := range clips {
+		if old.ID == clip.ID { // The client did not get the first answer and asks again.
+			return old, nil
 		}
 	}
-	current := latest(board)
-	if current.Revision != req.Base {
-		respond(w, 409, current)
-		return
+	if clips == nil && len(s.db.Boards) >= maxBoards {
+		return nil, &APIError{507, "the relay has too many boards"}
 	}
-	if current.Revision == ^uint64(0) {
-		respond(w, 507, map[string]string{"error": "revision exhausted"})
-		return
+	clip.Epoch, clip.Created = s.db.Epoch, time.Now().UTC()
+	clip.Revision = s.latest(board).Revision + 1
+	if err = saveJSON(filepath.Join(s.transferDir(board, clip.Offer.ID), "offer.json"), clip.Offer); err != nil {
+		return nil, err
 	}
-	if _, ok := s.db.Boards[name]; !ok && len(s.db.Boards) >= 32 {
-		respond(w, 507, map[string]string{"error": "board limit reached"})
-		return
-	}
-	c := Clip{Epoch: s.db.Epoch, Revision: current.Revision + 1, ID: req.ID, Base: req.Base, Origin: req.Origin, Note: req.Note, MIME: req.MIME, Data: req.Data, Formats: req.Formats, Created: time.Now().UTC()}
-	clips := append(append([]Clip(nil), board.Clips...), c)
-	size := 0
-	start := len(clips)
-	for start > 0 && len(clips)-start < historyLimit {
-		n := clips[start-1].packet().size()
-		if size+n > historyBytes {
-			break
-		}
-		size += n
-		start--
-	}
-	next := Database{Epoch: s.db.Epoch, Boards: make(map[string]Board, len(s.db.Boards)+1)}
-	maps.Copy(next.Boards, s.db.Boards)
-	next.Boards[name] = Board{Clips: clips[start:]}
-	if err := saveJSON(s.path, next); err != nil {
-		respond(w, 500, map[string]string{"error": "could not persist clipboard"})
-		return
+	next := Database{Epoch: s.db.Epoch, Boards: maps.Clone(s.db.Boards)}
+	next.Boards[board] = append(slices.Clone(clips[max(0, len(clips)-historyLimit+1):]), clip)
+	if err = saveJSON(s.path, next); err != nil {
+		return nil, err
 	}
 	s.db = next
-	s.wakeLocked()
-	respond(w, 201, c)
+	s.wake()
+	return clip, nil
+}
+
+func checkNote(note string) error {
+	if len(note) > maxNote || strings.ContainsFunc(note, unicode.IsControl) {
+		return fmt.Errorf("a note is one line of at most %d bytes", maxNote)
+	}
+	return nil
 }

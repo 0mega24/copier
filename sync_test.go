@@ -1,280 +1,219 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"os"
+	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 )
 
-type fakeClipboard struct {
-	packet Packet
-	reads  int
-	onRead func(int)
+// fakeDesktop is a clipboard without a desktop.
+type fakeDesktop struct {
+	offer  Offer
+	err    error
 	writes int
+	// prepare runs while sync fetches a remote copy.
+	prepare func(Offer) error
 }
 
-func (f *fakeClipboard) ReadPacket(context.Context) (Packet, error) {
-	f.reads++
-	if f.onRead != nil {
-		f.onRead(f.reads)
+func (f *fakeDesktop) Read(context.Context) (Offer, error) { return f.offer, f.err }
+func (f *fakeDesktop) Prepare(offer Offer) error {
+	if f.prepare != nil {
+		return f.prepare(offer)
 	}
-	return f.packet, nil
+	return nil
 }
 
-func (f *fakeClipboard) WritePacket(_ context.Context, p Packet) error {
-	f.packet = desktopProjection(p)
+func (f *fakeDesktop) Write(_ context.Context, offer Offer) error {
+	f.offer, f.err = offer, nil
 	f.writes++
 	return nil
 }
 
-func textPacket(s string) Packet {
-	return desktopProjection(Packet{MIME: "text/plain", Data: []byte(s)})
-}
-
-func TestSyncEchoAndNetworkWindow(t *testing.T) {
+func syncFixture(t *testing.T) (*Client, *fakeDesktop, *Syncer, func()) {
+	t.Helper()
 	_, c := fixture(t)
-	ctx := context.Background()
-	cb := &fakeClipboard{packet: textPacket("initial")}
-	s := &Syncer{client: c, clipboard: cb, path: filepath.Join(t.TempDir(), "sync.json")}
-	if err := s.step(ctx); err != nil {
+	desktop := &fakeDesktop{offer: textOffer(t, "from before sync")}
+	s, err := newSyncer(c, desktop, "clipboard")
+	if err != nil {
 		t.Fatal(err)
 	}
-	req := writeFor(c, t, "from server")
-	if _, err := c.put(ctx, req); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if cb.writes != 1 || string(cb.packet.Data) != "from server" {
-		t.Fatal("no desktop paste")
-	}
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	clips, _ := c.history(ctx)
-	if len(clips) != 1 {
-		t.Fatal("echo loop")
-	}
-	req = writeFor(c, t, "remote race")
-	if _, err := c.put(ctx, req); err != nil {
-		t.Fatal(err)
-	}
-	cb.onRead = func(n int) {
-		if n == cb.reads && n == 6 {
-			cb.packet = textPacket("new local")
+	step := func() {
+		t.Helper()
+		remote, err := c.latest(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	// Reads: init=1, first pull=2/3, no-op=4, race pull=5/6.
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if string(cb.packet.Data) != "new local" || cb.writes != 1 {
-		t.Fatal("overwrote local change during GET")
-	}
-	// The first step finds the conflict, the second one sends on top of the remote copy.
-	for range 2 {
-		if err := s.step(ctx); err != nil {
+		if err = s.step(t.Context(), remote); err != nil {
 			t.Fatal(err)
 		}
 	}
-	clips, _ = c.history(ctx)
-	if len(clips) != 3 || string(clips[1].Data) != "remote race" || string(clips[2].Data) != "new local" {
-		t.Fatalf("history after a conflict = %+v", clips)
+	step()
+	if clip, _ := c.latest(t.Context()); clip.Revision != 0 || desktop.writes != 0 {
+		t.Fatal("the first start must not move old copies")
 	}
+	return c, desktop, s, step
 }
 
-func TestOfflinePendingSurvivesRestart(t *testing.T) {
-	_, c := fixture(t)
-	ctx := context.Background()
-	cb := &fakeClipboard{packet: textPacket("initial")}
-	s := &Syncer{client: c, clipboard: cb, path: filepath.Join(t.TempDir(), "sync.json")}
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	cb.packet = textPacket("offline screenshot metadata")
-	original := c.config.URL
-	c.config.URL = "http://127.0.0.1:1"
-	if err := s.step(ctx); err == nil {
-		t.Fatal("offline accepted")
-	}
-	c.config.URL = original
-	restored := &Syncer{client: c, clipboard: cb, path: s.path}
-	if err := loadJSON(s.path, &restored.state); err != nil {
-		t.Fatal(err)
-	}
-	if restored.state.Pending == nil {
-		t.Fatal("outbox lost")
-	}
-	id := restored.state.Pending.ID
-	if err := restored.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	cur, _ := c.get(ctx, 0)
-	if cur.ID != id || string(cur.Data) != "offline screenshot metadata" {
-		t.Fatal("did not replay pending")
-	}
-}
-
-func TestSyncAdoptsCLIFileCopyWithoutEchoOrConflict(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	_, c := fixture(t)
-	ctx := context.Background()
-	cb := &fakeClipboard{packet: textPacket("initial")}
-	s := &Syncer{client: c, clipboard: cb, path: filepath.Join(t.TempDir(), "sync.json")}
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	p, err := announceFiles(ctx, makeTestFiles(t))
+func (c *Client) mustRead(t *testing.T) string {
+	t.Helper()
+	clip, err := c.latest(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	accepted, err := c.copyPacket(ctx, p, nil, "")
-	if err != nil {
+	if clip.Revision == 0 {
+		return ""
+	}
+	var data bytes.Buffer
+	if err = c.writeFormat(t.Context(), &data, clip.Offer, ""); err != nil {
 		t.Fatal(err)
 	}
-	cb.packet = p
-	if err := s.step(ctx); err != nil {
-		t.Fatal("CLI local copy caused false conflict", err)
+	return data.String()
+}
+
+func TestSyncMovesEachCopyOnce(t *testing.T) {
+	c, desktop, s, step := syncFixture(t)
+	remote := textOffer(t, "remote")
+	c.mustPublish(t, remote)
+	for range 3 {
+		step()
 	}
-	if s.state.Pending != nil || s.state.Revision != accepted.Revision {
-		t.Fatal("did not adopt matching head")
+	if desktop.offer.ID != remote.ID || desktop.writes != 1 {
+		t.Fatalf("desktop has %v after %d writes", desktop.offer.ID, desktop.writes)
 	}
-	if err := s.step(ctx); err != nil {
-		t.Fatal(err)
+	desktop.offer = textOffer(t, "local")
+	for range 3 {
+		step()
 	}
-	history, err := c.history(ctx)
-	if err != nil || len(history) != 1 {
-		t.Fatal("echoed CLI file copy", err)
+	if clip, _ := c.latest(t.Context()); clip.Revision != 2 || c.mustRead(t) != "local" || desktop.writes != 1 {
+		t.Fatalf("relay has revision %d, %q", clip.Revision, c.mustRead(t))
+	}
+	// A restart, or a copy that the command line put on both sides, is not a new copy.
+	restarted, err := newSyncer(c, desktop, "clipboard")
+	if err != nil || restarted.state != s.state {
+		t.Fatalf("state after a restart = %+v, %v", restarted, err)
+	}
+	desktop.offer = textOffer(t, "copy --local")
+	c.mustPublish(t, desktop.offer)
+	for range 2 {
+		step()
+	}
+	if clip, _ := c.latest(t.Context()); clip.Revision != 3 || desktop.writes != 1 {
+		t.Fatalf("sync repeated a copy: revision %d, %d writes", clip.Revision, desktop.writes)
 	}
 }
 
-// A clipboard that copier may not share must not reach the relay, and must not stop remote copies.
-func TestSyncKeepsReceivingWhileLocalCopyIsNotShared(t *testing.T) {
-	withLink := t.TempDir()
-	if err := os.Symlink("/etc/hostname", filepath.Join(withLink, "link")); err != nil {
-		t.Fatal(err)
+func TestSyncKeepsALocalCopyMadeDuringAFetch(t *testing.T) {
+	c, desktop, _, step := syncFixture(t)
+	c.mustPublish(t, textOffer(t, "remote"))
+	desktop.prepare = func(Offer) error {
+		desktop.offer = textOffer(t, "newer local")
+		return nil
 	}
-	for name, local := range map[string]Packet{
-		"empty after a reboot":  {MIME: "text/plain"},
-		"password or private":   {MIME: localOnlyMIME},
-		"folder with a symlink": nativeFilePacket([]string{withLink}),
-	} {
+	step()
+	if desktop.writes != 0 || c.mustRead(t) != "newer local" {
+		t.Fatalf("relay has %q after %d writes to the desktop", c.mustRead(t), desktop.writes)
+	}
+	if clips, _ := c.history(t.Context()); len(clips) != 2 {
+		t.Fatalf("history has %d copies, want the remote one too", len(clips))
+	}
+}
+
+func TestSyncReceivesWhileTheLocalCopyCannotBeShared(t *testing.T) {
+	for name, problem := range map[string]error{"empty or private": errNotShared, "unreadable": errors.New("a link")} {
 		t.Run(name, func(t *testing.T) {
-			_, c := fixture(t)
-			ctx := context.Background()
-			cb := &announcingClipboard{raw: textPacket("before")}
-			s := &Syncer{client: c, clipboard: cb, path: filepath.Join(t.TempDir(), "sync.json")}
-			if err := s.step(ctx); err != nil {
-				t.Fatal(err)
+			c, desktop, _, step := syncFixture(t)
+			c.mustPublish(t, textOffer(t, "first"))
+			step()
+			desktop.offer, desktop.err = Offer{}, problem
+			step()
+			if c.mustRead(t) != "first" {
+				t.Fatalf("relay has %q, want the earlier copy", c.mustRead(t))
 			}
-			if _, err := c.put(ctx, writeFor(c, t, "proof")); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.step(ctx); err != nil {
-				t.Fatal(err)
-			}
-			cb.raw = local
-			if err := s.step(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if head, _ := c.get(ctx, 0); string(head.Data) != "proof" {
-				t.Fatalf("relay holds %q, want the earlier copy", head.Data)
-			}
-			if _, err := c.put(ctx, writeFor(c, t, "next proof")); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.step(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if string(cb.raw.Data) != "next proof" {
-				t.Fatalf("desktop holds %q, want the remote copy", cb.raw.Data)
+			next := textOffer(t, "next")
+			c.mustPublish(t, next)
+			step()
+			if desktop.offer.ID != next.ID {
+				t.Fatal("the remote copy did not arrive")
 			}
 		})
 	}
 }
 
-type announcingClipboard struct{ raw Packet }
-
-func (f *announcingClipboard) ReadPacket(ctx context.Context) (Packet, error) {
-	return announcePacket(ctx, f.raw)
-}
-
-func (f *announcingClipboard) WritePacket(_ context.Context, p Packet) error {
-	f.raw = p
-	return nil
-}
-
-func TestSyncSurvivesConcurrentCopies(t *testing.T) {
-	_, c := fixture(t)
-	cb := &fakeClipboard{packet: textPacket("before")}
-	path := filepath.Join(t.TempDir(), "sync.json")
-	s := &Syncer{client: c, clipboard: cb, path: path}
-	if err := s.step(context.Background()); err != nil {
-		t.Fatal(err)
+// For example files, on a desktop where the mount does not start.
+func TestSyncGoesOnAfterACopyTheDesktopCannotTake(t *testing.T) {
+	c, desktop, s, _ := syncFixture(t)
+	bad, good := textOffer(t, "bad"), textOffer(t, "good")
+	desktop.prepare = func(offer Offer) error {
+		if offer.ID == bad.ID {
+			return errors.New("no mount")
+		}
+		return nil
 	}
-	if _, err := c.put(context.Background(), writeFor(c, t, "agent copy")); err != nil {
-		t.Fatal(err)
+	desktop.offer = textOffer(t, "local")
+	if err := s.step(t.Context(), c.mustPublish(t, bad)); err != nil || c.mustRead(t) != "local" {
+		t.Fatalf("step() = %v, relay has %q; want the local copy", err, c.mustRead(t))
 	}
-	cb.packet = textPacket("user copy")
-	ctx, cancel := context.WithCancel(context.Background())
+	c.mustPublish(t, bad)
+	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- runSync(ctx, c, cb, path, 100*time.Millisecond, "") }()
-	head, err := c.next(context.Background(), 1)
-	if err != nil || string(head.Data) != "user copy" {
-		t.Fatalf("latest copy = %q, %v; want the user copy", head.Data, err)
+	tried := make(chan struct{}, 100)
+	prepare := desktop.prepare
+	desktop.prepare = func(offer Offer) error {
+		tried <- struct{}{}
+		return prepare(offer)
 	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal("sync stopped after a conflict:", err)
-	}
-}
-
-func TestLimitCountsEachFormatOnce(t *testing.T) {
-	for size, want := range map[int]bool{17 << 20: true, maxClip: true, maxClip + 1: false} {
-		data := make([]byte, size)
-		p := Packet{MIME: "image/png", Data: data, Formats: map[string]Format{"image/png": {Data: data, Type: "image/png", Bits: 8}}}
-		if p.valid() != want {
-			t.Errorf("valid() of a %d byte PNG = %v, want %v", size, !want, want)
-		}
-	}
-}
-
-func TestExpiredCopiesLeaveTheDisk(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	for _, text := range []string{"old password", "new text"} {
-		if _, err := announcePacket(context.Background(), textPacket(text)); err != nil {
-			t.Fatal(err)
-		}
-		if text == "old password" {
-			old := time.Now().Add(-offerLifetime - time.Minute)
-			for _, pattern := range []string{"offers/*", "offers/index/*"} {
-				paths, _ := filepath.Glob(filepath.Join(stateDir(), pattern))
-				for _, p := range paths {
-					if err := os.Chtimes(p, old, old); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-		}
-	}
-	cleanState()
-	var found strings.Builder
-	err := filepath.WalkDir(stateDir(), func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := os.ReadFile(path)
-		found.Write(b)
-		return err
+	go func() { done <- s.run(ctx, nil) }()
+	<-tried
+	c.mustPublish(t, good)
+	eventually(t, "copy after the bad one", func() bool {
+		state := SyncState{}
+		return loadJSON(s.path, &state) == nil && state.Offer == good.ID
 	})
-	if err != nil {
-		t.Fatal(err)
+	stop()
+	if err := <-done; err != nil || desktop.offer.ID != good.ID {
+		t.Fatalf("run() = %v, desktop has %s", err, desktop.offer.ID)
 	}
-	if strings.Contains(found.String(), "old password") || !strings.Contains(found.String(), "new text") {
-		t.Fatal("cleanState must delete the expired copy and keep the current one")
+}
+
+func TestSyncAfterAnOutageAndANewRelay(t *testing.T) {
+	c, desktop, s, step := syncFixture(t)
+	remote, _ := c.latest(t.Context())
+	url := c.URL
+	c.URL = "http://127.0.0.1:1"
+	desktop.offer = textOffer(t, "made offline")
+	if err := s.step(t.Context(), remote); err == nil {
+		t.Fatal("no error without a relay")
+	}
+	c.URL = url
+	step()
+	if c.mustRead(t) != "made offline" {
+		t.Fatalf("relay has %q", c.mustRead(t))
+	}
+	_, c.URL = startRelay(t, testToken)
+	step()
+	desktop.offer = textOffer(t, "for the new relay")
+	step()
+	if c.mustRead(t) != "for the new relay" {
+		t.Fatalf("new relay has %q", c.mustRead(t))
+	}
+}
+
+func TestSyncRunsUntilItIsStopped(t *testing.T) {
+	c, desktop, s, _ := syncFixture(t)
+	ctx, stop := context.WithCancel(t.Context())
+	changed := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx, changed) }()
+	want := textOffer(t, "from another machine")
+	c.mustPublish(t, want)
+	eventually(t, "remote copy", func() bool {
+		state := SyncState{}
+		return loadJSON(filepath.Clean(s.path), &state) == nil && state.Offer == want.ID
+	})
+	stop()
+	if err := <-done; err != nil || desktop.offer.ID != want.ID {
+		t.Fatalf("run() = %v, desktop has %s", err, desktop.offer.ID)
 	}
 }

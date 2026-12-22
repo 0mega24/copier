@@ -34,11 +34,10 @@ linters:
         - fmt.Fprintln
     gosec:
       excludes:
-        - G103 # rename_linux.go passes two C strings to renameat2.
         - G104 # errcheck does this.
         - G115 # Offer sizes are checked against maxOfferBytes, and IDs come from the kernel.
-        - G702 # Runs itself and python3 with the embedded helper.
-        - G204 # The same.
+        - G204 # background.go starts copier itself.
+        - G702 # The same.
         - G304 # Opening the paths a user names is what copier does. Remote names go
         - G703 # through validFileName and os.Root.
         - G704 # The relay URL is the user's own configuration.
