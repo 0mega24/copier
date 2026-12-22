@@ -9,8 +9,10 @@ import (
 	"unicode/utf8"
 )
 
-const maxFileEntries = 4096
-const maxFileDepth = 64
+const (
+	maxFileEntries = 4096
+	maxFileDepth   = 64
+)
 
 // Only native file targets trigger filesystem reads. Plain text that happens
 // to contain a filename or URL never grants permission to read that file.
@@ -98,7 +100,7 @@ func validFileName(name string) bool {
 	if clean == "" || path.Clean(clean) != clean || strings.Count(clean, "/") >= maxFileDepth {
 		return false
 	}
-	for _, part := range strings.Split(clean, "/") {
+	for part := range strings.SplitSeq(clean, "/") {
 		if part == "." || part == ".." || part == "" || len(part) > 255 {
 			return false
 		}

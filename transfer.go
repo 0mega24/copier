@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -29,6 +30,7 @@ func (c *Client) binaryRequest(ctx context.Context, method, suffix string, data 
 	client.Timeout = 2 * time.Minute
 	return client.Do(req)
 }
+
 func responseError(resp *http.Response) error {
 	defer resp.Body.Close()
 	var value struct {
@@ -55,7 +57,7 @@ func (c *Client) readChunk(ctx context.Context, o Offer, index int, chunk int64)
 		defer file.Close()
 		data := make([]byte, expected)
 		n, err := file.ReadAt(data, chunk*chunkSize)
-		if err != nil && !(err == io.EOF && int64(n) == expected) {
+		if err != nil && (!errors.Is(err, io.EOF) || int64(n) != expected) {
 			return nil, err
 		}
 		record, err := ownedOffer(o.ID)
@@ -137,6 +139,7 @@ func (c *Client) cachedChunk(key string) []byte {
 	defer c.cacheMu.Unlock()
 	return c.chunkCache[key]
 }
+
 func (c *Client) rememberChunk(key string, data []byte) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
@@ -245,6 +248,7 @@ func (c *Client) deliver(ctx context.Context, p Packet) (onRelay bool, err error
 	}
 	return false, errors.Join(err, c.ensureAgent())
 }
+
 func (c *Client) upload(ctx context.Context, o Offer) error {
 	for i, e := range o.Entries {
 		if e.Dir {
@@ -262,6 +266,7 @@ func (c *Client) upload(ctx context.Context, o Offer) error {
 	}
 	return nil
 }
+
 func (c *Client) reportDelivery(ctx context.Context, p Packet) {
 	onRelay, err := c.deliver(ctx, p)
 	if err != nil {
@@ -283,9 +288,11 @@ func (c *Client) failJob(ctx context.Context, job ChunkJob) error {
 	resp.Body.Close()
 	return nil
 }
+
 func agentKey(c *Client, device string) string {
 	return digest([]byte(c.config.URL + "\n" + c.config.Board + "\n" + device))[:20]
 }
+
 func (c *Client) agentStep(ctx context.Context) error {
 	device, err := deviceID()
 	if err != nil {
@@ -300,6 +307,7 @@ func (c *Client) agentStep(ctx context.Context) error {
 	}
 	return err
 }
+
 func (c *Client) runAgent(ctx context.Context) error {
 	device, err := deviceID()
 	if err != nil {
@@ -339,9 +347,11 @@ func (c *Client) runAgent(ctx context.Context) error {
 		}
 	}
 }
+
 func (c *Client) childEnv() []string {
 	return append(os.Environ(), "COPIER_URL="+c.config.URL, "COPIER_TOKEN="+c.config.Token, "COPIER_BOARD="+c.config.Board)
 }
+
 func (c *Client) ensureAgent() error {
 	if os.Getenv("COPIER_NO_AUTOSTART") == "1" {
 		return nil
@@ -364,7 +374,7 @@ func (c *Client) ensureAgent() error {
 	if c.allowHTTP {
 		args = append(args, "--allow-http")
 	}
-	log, err := os.OpenFile(filepath.Join(stateDir(), "agent-"+key+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	log, err := os.OpenFile(filepath.Join(stateDir(), "agent-"+key+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -400,6 +410,7 @@ func (c *Client) copyEntry(ctx context.Context, o Offer, index int, dst io.Write
 	}
 	return nil
 }
+
 func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) ([]string, error) {
 	if o.Kind != "files" {
 		return nil, fmt.Errorf("clipboard offer is not a file selection")
@@ -414,7 +425,7 @@ func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) 
 		}
 		return nil, fmt.Errorf("destination already exists")
 	}
-	if err = os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 		return nil, err
 	}
 	temp, err := os.MkdirTemp(filepath.Dir(full), ".copier-offer-*")
@@ -429,7 +440,7 @@ func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) 
 	defer root.Close()
 	for i, e := range o.Entries {
 		if e.Dir {
-			if err = root.Mkdir(e.Path, 0700); err != nil {
+			if err = root.Mkdir(e.Path, 0o700); err != nil {
 				return nil, err
 			}
 			continue
@@ -450,9 +461,9 @@ func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) 
 			return nil, closeErr
 		}
 	}
-	for i := len(o.Entries) - 1; i >= 0; i-- {
-		if o.Entries[i].Dir {
-			f, err := root.Open(o.Entries[i].Path)
+	for _, v := range slices.Backward(o.Entries) {
+		if v.Dir {
+			f, err := root.Open(v.Path)
 			if err != nil {
 				return nil, err
 			}
@@ -490,6 +501,7 @@ func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) 
 	}
 	return paths, nil
 }
+
 func (c *Client) streamOfferFormat(ctx context.Context, o Offer, name string, w io.Writer) error {
 	if o.Kind != "clipboard" {
 		return fmt.Errorf("use paste --files for a file selection")

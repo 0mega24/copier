@@ -25,6 +25,7 @@ type ChunkReceipt struct {
 
 func (s *Relay) chunkRoot() string                   { return s.path + ".chunks" }
 func (s *Relay) transferDir(board, id string) string { return filepath.Join(s.chunkRoot(), board, id) }
+
 func chunkBase(dir string, index int, chunk int64) string {
 	return filepath.Join(dir, fmt.Sprintf("%d-%d", index, chunk))
 }
@@ -40,12 +41,10 @@ func chunkLength(o Offer, index int, chunk int64) (int64, error) {
 	if chunk >= ((size + chunkSize - 1) / chunkSize) {
 		return 0, fmt.Errorf("chunk outside file")
 	}
-	remain := size - chunk*chunkSize
-	if remain > chunkSize {
-		remain = chunkSize
-	}
+	remain := min(size-chunk*chunkSize, chunkSize)
 	return remain, nil
 }
+
 func (s *Relay) offerForTransfer(board, id string) (Offer, error) {
 	var o Offer
 	lease := filepath.Join(s.transferDir(board, id), "offer.json")

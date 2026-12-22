@@ -190,11 +190,15 @@ class DataControlTests(unittest.TestCase):
                     packet = client.capture()
                     self.assertEqual(packet["mime"], "text/plain;charset=utf-8")
                     self.assertEqual({k: base64.b64decode(v["data"]) for k, v in packet["formats"].items()}, compositor.formats)
+                    marker = "application/vnd.copier.offer"
+                    packet["formats"] = {marker: {"data": "e30=", "type": marker, "bits": 8}, **packet["formats"]}
                     rd, wr = os.pipe()
                     try:
                         client.own(packet, wr)
                         self.assertEqual(os.read(rd, 1), b"1")
-                        self.assertEqual(compositor.owned, compositor.formats)
+                        self.assertEqual(compositor.owned, {**compositor.formats, marker: b"{}"})
+                        # wl-paste without --type takes the first format: never copier's own.
+                        self.assertEqual(list(compositor.owned)[-1], marker)
                     finally:
                         os.close(rd)
                 finally:

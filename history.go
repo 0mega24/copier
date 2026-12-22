@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -53,8 +54,8 @@ func printHistory(w io.Writer, clips []Clip) error {
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "REV\tTIME\tFROM\tTYPE\tSIZE\tWHAT")
 	infos := describeAll(clips)
-	for i := len(infos) - 1; i >= 0; i-- {
-		info := infos[i]
+	for _, info := range slices.Backward(infos) {
+
 		what := make([]string, 0, len(info.Files)+1)
 		for _, name := range info.Files {
 			what = append(what, strconv.Quote(name))

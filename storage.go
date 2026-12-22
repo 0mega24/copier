@@ -24,7 +24,7 @@ func saveJSON(path string, value any) error {
 }
 
 func saveBytes(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".copier-*")
@@ -33,7 +33,7 @@ func saveBytes(path string, data []byte) error {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	if err = f.Chmod(0600); err != nil {
+	if err = f.Chmod(0o600); err != nil {
 		return err
 	}
 	if _, err = f.Write(data); err != nil {
@@ -66,10 +66,10 @@ func loadJSON(path string, value any) error {
 
 // A separate stable inode protects atomic-renamed snapshots across processes.
 func lockFile(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

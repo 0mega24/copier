@@ -6,7 +6,6 @@ is put in argv, the environment, or a temporary plaintext file.
 """
 import base64
 import ctypes as C
-import ctypes.util
 import json
 import os
 import select
@@ -14,7 +13,7 @@ import struct
 import sys
 import subprocess
 
-OFFER_MIME = "application/vnd.copier.offer+json"
+OFFER_MIME = "application/vnd.copier.offer"
 LOCAL_ONLY_MIME = "application/vnd.copier.local-only"
 
 
@@ -38,10 +37,11 @@ SKIP = {"TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "INCR",
 
 
 def library(name):
-    path = ctypes.util.find_library(name)
-    if not path:
-        raise RuntimeError("install GTK3 runtime libraries (libgtk-3-0 / gtk3)")
-    return C.CDLL(path)
+    # By soname, not find_library: that needs ldconfig or gcc, which NixOS does not have.
+    try:
+        return C.CDLL(f"lib{name}.so.0")
+    except OSError as exc:
+        raise RuntimeError("install GTK3 runtime libraries (libgtk-3-0 / gtk3)") from exc
 
 
 def init():
@@ -171,9 +171,7 @@ def capture():
         gtk.gtk_main_iteration()
     if generation[0] != before:
         raise RuntimeError("clipboard owner changed during capture; retry")
-    preferred = next((x for x in ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
-                                  "image/png", "text/html") if x in formats), sorted(formats)[0])
-    return {"mime": preferred, "formats": formats}
+    return {"mime": by_preference(formats)[0], "formats": formats}
 
 
 def watch():
@@ -207,7 +205,8 @@ def own(packet, ready_fd=None):
             formats[name] = {"data": packet["data"], "type": name, "bits": 8}
     entries = (Entry * len(formats))()
     values = []
-    for i, (name, f) in enumerate(sorted(formats.items())):
+    for i, name in enumerate(by_preference(formats)):
+        f = formats[name]
         entries[i] = Entry(name.encode(), 0, i)
         raw = base64.b64decode(f["data"], validate=True)
         if f["bits"] == 32:

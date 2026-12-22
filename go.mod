@@ -1,4 +1,4 @@
-module copier
+module github.com/0mega24/copier
 
 go 1.24
 

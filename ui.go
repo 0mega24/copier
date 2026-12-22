@@ -193,6 +193,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 		}
 	}
 }
+
 func preview(b []byte) string {
 	if len(b) > 160 {
 		return strconv.Quote(string(b[:160])) + "…"

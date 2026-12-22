@@ -14,11 +14,14 @@ import (
 	"time"
 )
 
-const offerMIME = "application/vnd.copier.offer+json"
-const localOnlyMIME = "application/vnd.copier.local-only"
-const chunkSize = int64(1 << 20)
-const maxOfferBytes = int64(16 << 30)
-const offerLifetime = 24 * time.Hour
+// offerMIME has no "json" in its name: wl-paste would then take it for text and paste it.
+const (
+	offerMIME     = "application/vnd.copier.offer"
+	localOnlyMIME = "application/vnd.copier.local-only"
+	chunkSize     = int64(1 << 20)
+	maxOfferBytes = int64(16 << 30)
+	offerLifetime = 24 * time.Hour
+)
 
 // maxEagerEntries bounds the requests that one copy makes before it returns.
 const maxEagerEntries = 256
@@ -72,7 +75,7 @@ func deviceID() (string, error) {
 	var value struct {
 		ID string `json:"id"`
 	}
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		err := loadJSON(path, &value)
 		if err == nil {
 			if !idPattern.MatchString(value.ID) {
@@ -100,11 +103,14 @@ func deviceID() (string, error) {
 	}
 	return "", fmt.Errorf("device identity is busy")
 }
+
 func fingerprint(info os.FileInfo) Fingerprint {
 	stat := info.Sys().(*syscall.Stat_t)
-	return Fingerprint{uint64(stat.Dev), stat.Ino, info.Size(), info.ModTime().UnixNano(), stat.Ctim.Sec*1e9 + stat.Ctim.Nsec}
+	return Fingerprint{stat.Dev, stat.Ino, info.Size(), info.ModTime().UnixNano(), stat.Ctim.Sec*1e9 + stat.Ctim.Nsec}
 }
+
 func offerPacket(o Offer) Packet { b, _ := json.Marshal(o); return Packet{MIME: offerMIME, Data: b} }
+
 func packetOffer(p Packet) (Offer, error) {
 	var o Offer
 	if p.MIME != offerMIME || len(p.Data) > 1<<20 {
@@ -126,7 +132,7 @@ func packetOffer(p Packet) (Offer, error) {
 	dirs := map[string]bool{}
 	targets := map[string]bool{}
 	for _, e := range o.Entries {
-		if !validFileName(e.Path) || strings.HasSuffix(e.Path, "/") || names[e.Path] || e.Size < 0 || e.Size > maxOfferBytes-total || (e.Dir && e.Size != 0) || e.Mode&^uint32(0700) != 0 {
+		if !validFileName(e.Path) || strings.HasSuffix(e.Path, "/") || names[e.Path] || e.Size < 0 || e.Size > maxOfferBytes-total || (e.Dir && e.Size != 0) || e.Mode&^uint32(0o700) != 0 {
 			return o, fmt.Errorf("invalid offer entry")
 		}
 		total += e.Size
@@ -180,6 +186,7 @@ func ownedOffer(id string) (OwnedOffer, error) {
 	err := loadJSON(filepath.Join(offerDir(id), "offer.json"), &record)
 	return record, err
 }
+
 func commitOwnedOffer(o Offer, bindings []Binding, signature string) (Packet, error) {
 	index := filepath.Join(stateDir(), "offers", "index", signature+".json")
 	var prior struct {
@@ -236,9 +243,9 @@ func announceFiles(ctx context.Context, paths []string) (Packet, error) {
 		} else {
 			total += size
 		}
-		mode := uint32(0600 | info.Mode().Perm()&0100)
+		mode := uint32(0o600 | info.Mode().Perm()&0o100)
 		if info.IsDir() {
-			mode = 0700
+			mode = 0o700
 		}
 		o.Entries = append(o.Entries, OfferEntry{Path: name, Dir: info.IsDir(), Size: size, Mode: mode})
 		bindings = append(bindings, Binding{Root: base, Relative: relative, Stat: fingerprint(info)})
@@ -362,11 +369,11 @@ func announcePacket(ctx context.Context, p Packet) (Packet, error) {
 		f := projected.Formats[name]
 		filename := fmt.Sprintf("format-%d", i)
 		base := offerDir(o.ID)
-		if err = os.MkdirAll(base, 0700); err != nil {
+		if err = os.MkdirAll(base, 0o700); err != nil {
 			return Packet{}, err
 		}
 		full := filepath.Join(base, filename)
-		if err = os.WriteFile(full, f.Data, 0600); err != nil {
+		if err = os.WriteFile(full, f.Data, 0o600); err != nil {
 			return Packet{}, err
 		}
 		file, err := os.Open(full)
@@ -382,7 +389,7 @@ func announcePacket(ctx context.Context, p Packet) (Packet, error) {
 		if statErr != nil {
 			return Packet{}, statErr
 		}
-		o.Entries = append(o.Entries, OfferEntry{Path: filename, Size: int64(len(f.Data)), Mode: 0600, Name: name, Type: f.Type, Bits: f.Bits})
+		o.Entries = append(o.Entries, OfferEntry{Path: filename, Size: int64(len(f.Data)), Mode: 0o600, Name: name, Type: f.Type, Bits: f.Bits})
 		bindings = append(bindings, Binding{Root: base, Relative: filename, Stat: fingerprint(info)})
 	}
 	return commitOwnedOffer(o, bindings, signature)
@@ -420,6 +427,7 @@ func openOfferedFile(o Offer, index int) (*os.File, error) {
 	}
 	return f, nil
 }
+
 func localOfferPaths(o Offer) ([]string, error) {
 	record, err := ownedOffer(o.ID)
 	if err != nil {

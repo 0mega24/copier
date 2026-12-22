@@ -65,6 +65,7 @@ func configDir() string {
 	}
 	return filepath.Join(base, "copier")
 }
+
 func stateDir() string {
 	if s := os.Getenv("XDG_STATE_HOME"); s != "" {
 		return filepath.Join(s, "copier")
@@ -75,6 +76,7 @@ func stateDir() string {
 	}
 	return filepath.Join(home, ".local", "state", "copier")
 }
+
 func readConfig() (Config, error) {
 	c := Config{Board: "default"}
 	if err := loadJSON(filepath.Join(configDir(), "config.json"), &c); err != nil && !isNotExist(err) {
@@ -101,6 +103,7 @@ func readToken(path string) (string, error) {
 	}
 	return "", fmt.Errorf("no token in %s", path)
 }
+
 func newClient(c Config, allowHTTP bool) (*Client, error) {
 	u, err := url.Parse(c.URL)
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
@@ -130,7 +133,7 @@ func (c *Client) request(ctx context.Context, method, suffix string, body any, o
 			return err
 		}
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if attempt > 0 {
 			// Crypto-random jitter prevents all reconnecting machines retrying together.
 			var j [1]byte
@@ -185,6 +188,7 @@ func (c *Client) request(ctx context.Context, method, suffix string, body any, o
 	}
 	return err
 }
+
 func (c *Client) get(ctx context.Context, rev uint64) (Clip, error) {
 	var out Clip
 	suffix := ""
@@ -213,11 +217,13 @@ func (c *Client) put(ctx context.Context, w Write) (Clip, error) {
 	err := c.request(ctx, "PUT", "", w, &out)
 	return out, err
 }
+
 func (c *Client) history(ctx context.Context) ([]Clip, error) {
 	var out []Clip
 	err := c.request(ctx, "GET", "/history", nil, &out)
 	return out, err
 }
+
 func origin() string {
 	if v := os.Getenv("COPIER_DEVICE"); v != "" {
 		return v
@@ -237,6 +243,7 @@ type Pending struct {
 func (c *Client) copy(ctx context.Context, data []byte, mime string, base *uint64) (Clip, error) {
 	return c.copyPacket(ctx, Packet{MIME: mime, Data: data}, base, "")
 }
+
 func (c *Client) copyPacket(ctx context.Context, packet Packet, base *uint64, note string) (Clip, error) {
 	if packet.size() == 0 {
 		return Clip{}, fmt.Errorf("nothing to copy: the input is empty")

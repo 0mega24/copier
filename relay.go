@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -18,11 +19,13 @@ import (
 	"unicode"
 )
 
-const maxClip = 32 << 20
-const historyLimit = 100
-const historyBytes = 128 << 20
-const minToken = 16
-const maxNote = 500
+const (
+	maxClip      = 32 << 20
+	historyLimit = 100
+	historyBytes = 128 << 20
+	minToken     = 16
+	maxNote      = 500
+)
 
 // longPoll stays below the client's 10 s request timeout.
 const longPoll = 5 * time.Second
@@ -49,6 +52,7 @@ func (p Packet) size() int {
 	}
 	return n
 }
+
 func (p Packet) valid() bool {
 	if p.MIME == "" || len(p.MIME) > 256 || strings.ContainsAny(p.MIME, "\x00\r\n") || p.size() > maxClip || len(p.Formats) > 128 {
 		return false
@@ -193,8 +197,10 @@ func latest(b Board) Clip {
 	return b.Clips[len(b.Clips)-1]
 }
 
-var namePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-var idPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var (
+	namePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	idPattern   = regexp.MustCompile(`^[a-f0-9]{32}$`)
+)
 
 func respond(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -348,9 +354,7 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		start--
 	}
 	next := Database{Epoch: s.db.Epoch, Boards: make(map[string]Board, len(s.db.Boards)+1)}
-	for k, v := range s.db.Boards {
-		next.Boards[k] = v
-	}
+	maps.Copy(next.Boards, s.db.Boards)
 	next.Boards[name] = Board{Clips: clips[start:]}
 	if err := saveJSON(s.path, next); err != nil {
 		respond(w, 500, map[string]string{"error": "could not persist clipboard"})

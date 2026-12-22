@@ -33,6 +33,7 @@ func fixture(t *testing.T) (*Relay, *Client) {
 	}
 	return r, c
 }
+
 func writeFor(c *Client, t *testing.T, data string) Write {
 	t.Helper()
 	cur, err := c.get(context.Background(), 0)
@@ -41,6 +42,7 @@ func writeFor(c *Client, t *testing.T, data string) Write {
 	}
 	return Write{Epoch: cur.Epoch, ID: newID(), Base: cur.Revision, Origin: "test", MIME: "text/plain", Data: []byte(data)}
 }
+
 func TestConcurrentCAS(t *testing.T) {
 	_, c := fixture(t)
 	const writers = 24
@@ -76,6 +78,7 @@ func TestConcurrentCAS(t *testing.T) {
 		t.Fatalf("history %d %v", len(history), err)
 	}
 }
+
 func TestIdempotencyPersistenceAndBinaryBundle(t *testing.T) {
 	r, c := fixture(t)
 	req := writeFor(c, t, "plain\x00text")
@@ -107,6 +110,7 @@ func TestIdempotencyPersistenceAndBinaryBundle(t *testing.T) {
 		t.Fatalf("ID reuse: %v", err)
 	}
 }
+
 func TestLostResponseRetriesSameOperation(t *testing.T) {
 	r, _ := fixture(t)
 	var dropped atomic.Bool
@@ -136,6 +140,7 @@ func TestLostResponseRetriesSameOperation(t *testing.T) {
 		t.Fatal("duplicate write")
 	}
 }
+
 func TestAuthValidationAndEpoch(t *testing.T) {
 	r, c := fixture(t)
 	rr := httptest.NewRecorder()
@@ -161,6 +166,7 @@ func TestAuthValidationAndEpoch(t *testing.T) {
 		t.Fatal("remote HTTP allowed")
 	}
 }
+
 func TestPersistenceFailureDoesNotPublish(t *testing.T) {
 	r, c := fixture(t)
 	req := writeFor(c, t, "uncommitted")
@@ -174,13 +180,14 @@ func TestPersistenceFailureDoesNotPublish(t *testing.T) {
 		t.Fatalf("published failed write: %d", rr.Code)
 	}
 }
+
 func TestHistoryRetentionAndExpiredRetry(t *testing.T) {
 	_, c := fixture(t)
 	first := writeFor(c, t, "0")
 	if _, err := c.put(context.Background(), first); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < historyLimit; i++ {
+	for range historyLimit {
 		req := writeFor(c, t, "new")
 		if _, err := c.put(context.Background(), req); err != nil {
 			t.Fatal(err)
@@ -196,6 +203,7 @@ func TestHistoryRetentionAndExpiredRetry(t *testing.T) {
 		t.Fatalf("expired retry re-applied: %v", err)
 	}
 }
+
 func TestFileLockAndPermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "db.json")
 	lock, err := lockFile(path + ".lock")
@@ -211,7 +219,7 @@ func TestFileLockAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatal("permissions", err)
 	}
 }

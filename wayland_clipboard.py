@@ -5,7 +5,6 @@ Both ext-data-control and wlr-data-control are supported. No focused window or
 keyboard input is needed. Unsupported compositors may use the GTK XWayland path.
 """
 import ctypes as C
-import ctypes.util
 import os
 import re
 import select
@@ -24,6 +23,16 @@ def shareable(names):
     if "image/png" in names:
         return [name for name in names if not BULKY_IMAGE.match(name)]
     return names
+
+
+PREFERRED = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "text/html")
+
+
+def by_preference(names):
+    """Useful formats first and copier's own markers last: some programs paste the first format."""
+    return sorted(names, key=lambda name: (
+        name.startswith("application/vnd.copier."),
+        PREFERRED.index(name) if name in PREFERRED else len(PREFERRED), name))
 
 
 class ProtocolUnavailable(RuntimeError):
@@ -47,7 +56,7 @@ WLInterface._fields_ = [("name", C.c_char_p), ("version", C.c_int),
 class WaylandClipboard:
     def __init__(self, selection, watching=False):
         self.watching = watching
-        self.lib = C.CDLL(ctypes.util.find_library("wayland-client") or "libwayland-client.so.0")
+        self.lib = C.CDLL("libwayland-client.so.0")
         self.keep, self.callbacks, self.offers, self.globals = [], [], {}, {}
         self.selection, self.current, self.generation, self.cancelled = selection, None, 0, False
         self.error = None
@@ -200,7 +209,7 @@ class WaylandClipboard:
             return {"mime": "text/plain", "data": ""}
         generation = self.generation
         names = sorted(set(self.offers[self.current]))
-        offer_mime = "application/vnd.copier.offer+json"
+        offer_mime = "application/vnd.copier.offer"
         local_mime = "application/vnd.copier.local-only"
         if PASSWORD_HINT in names and sys.argv[1] != "read-publish":
             return {"mime": local_mime, "data": ""}
@@ -245,8 +254,7 @@ class WaylandClipboard:
             return {"mime": offer_mime, "data": formats[offer_mime]["data"]}
         if names == [local_mime]:
             return {"mime": local_mime, "data": formats[local_mime]["data"]}
-        preferred = next((n for n in ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "text/html") if n in formats), names[0])
-        return {"mime": preferred, "formats": formats}
+        return {"mime": by_preference(formats)[0], "formats": formats}
 
     def own(self, packet, ready_fd):
         formats = packet.get("formats") or {packet["mime"]: {"data": packet["data"], "bits": 8, "type": packet["mime"]}}
@@ -272,8 +280,8 @@ class WaylandClipboard:
         def cancel():
             self.cancelled = True
         self.listen(source, [(send, [C.c_char_p, C.c_int]), (cancel, [])])
-        for name in payloads:
-            self.marshal(source, 0, None, C.c_char_p(name))
+        for name in by_preference(formats):
+            self.marshal(source, 0, None, C.c_char_p(name.encode()))
         self.marshal(self.device, 2 if self.selection == "primary" else 0, None, C.c_void_p(source))
         self.roundtrip()
         if self.cancelled:

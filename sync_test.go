@@ -23,11 +23,13 @@ func (f *fakeClipboard) ReadPacket(context.Context) (Packet, error) {
 	}
 	return f.packet, nil
 }
+
 func (f *fakeClipboard) WritePacket(_ context.Context, p Packet) error {
 	f.packet = desktopProjection(p)
 	f.writes++
 	return nil
 }
+
 func textPacket(s string) Packet {
 	return desktopProjection(Packet{MIME: "text/plain", Data: []byte(s)})
 }

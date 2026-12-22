@@ -26,7 +26,7 @@ func (n *OfferNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.Att
 	out.Uid = uint32(os.Getuid())
 	out.Gid = uint32(os.Getgid())
 	if n.index < 0 {
-		out.Mode = syscall.S_IFDIR | 0700
+		out.Mode = syscall.S_IFDIR | 0o700
 		return 0
 	}
 	e := n.offer.Entries[n.index]
@@ -40,12 +40,14 @@ func (n *OfferNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.Att
 	}
 	return 0
 }
+
 func (n *OfferNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if flags&syscall.O_ACCMODE != syscall.O_RDONLY {
 		return nil, 0, syscall.EROFS
 	}
 	return n, fuse.FOPEN_KEEP_CACHE, 0
 }
+
 func (n *OfferNode) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off < 0 || n.index < 0 {
 		return nil, syscall.EINVAL
@@ -54,10 +56,7 @@ func (n *OfferNode) Read(ctx context.Context, dest []byte, off int64) (fuse.Read
 	if off >= e.Size {
 		return fuse.ReadResultData(nil), 0
 	}
-	need := int64(len(dest))
-	if need > e.Size-off {
-		need = e.Size - off
-	}
+	need := min(int64(len(dest)), e.Size-off)
 	nread := int64(0)
 	for nread < need {
 		chunk := (off + nread) / chunkSize
@@ -67,10 +66,7 @@ func (n *OfferNode) Read(ctx context.Context, dest []byte, off int64) (fuse.Read
 			return nil, syscall.EIO
 		}
 		offset := (off + nread) % chunkSize
-		take := int64(len(data)) - offset
-		if take > need-nread {
-			take = need - nread
-		}
+		take := min(int64(len(data))-offset, need-nread)
 		if take <= 0 {
 			return nil, syscall.EIO
 		}
@@ -79,6 +75,7 @@ func (n *OfferNode) Read(ctx context.Context, dest []byte, off int64) (fuse.Read
 	}
 	return fuse.ReadResultData(dest[:nread]), 0
 }
+
 func (n *OfferNode) OnAdd(ctx context.Context) {
 	if n.index != -1 {
 		return
@@ -108,6 +105,7 @@ func mountOffer(client *Client, offer Offer, mountpoint string) (*fuse.Server, e
 	}
 	return fs.Mount(mountpoint, &OfferNode{client: client, offer: offer, index: -1}, &fs.Options{MountOptions: fuse.MountOptions{FsName: "copier", Name: "copier", Options: []string{"ro"}, DisableXAttrs: true}, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())})
 }
+
 func runMount(ctx context.Context, specPath string) error {
 	lock, err := lockFile(specPath + ".lock")
 	if err != nil {
@@ -159,10 +157,12 @@ func runMount(ctx context.Context, specPath string) error {
 		}
 	}
 }
+
 func isFuseMount(path string) bool {
 	var stat syscall.Statfs_t
 	return syscall.Statfs(path, &stat) == nil && stat.Type == 0x65735546
 }
+
 func (c *Client) lazyOfferPaths(ctx context.Context, o Offer, base string) ([]string, error) {
 	device, err := deviceID()
 	if err != nil {
@@ -185,7 +185,7 @@ func (c *Client) lazyOfferPaths(ctx context.Context, o Offer, base string) ([]st
 	target := filepath.Join(base, "lazy-"+namespace+"-"+o.ID)
 	specPath := filepath.Join(stateDir(), "mounts", namespace+"-"+o.ID+"-"+digest([]byte(target))[:12]+".json")
 	if !isFuseMount(target) {
-		if err = os.MkdirAll(target, 0700); err != nil {
+		if err = os.MkdirAll(target, 0o700); err != nil {
 			return nil, err
 		}
 		items, err := os.ReadDir(target)
@@ -202,7 +202,7 @@ func (c *Client) lazyOfferPaths(ctx context.Context, o Offer, base string) ([]st
 		if err != nil {
 			return nil, err
 		}
-		file, err := os.OpenFile(specPath+".log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		file, err := os.OpenFile(specPath+".log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -216,7 +216,7 @@ func (c *Client) lazyOfferPaths(ctx context.Context, o Offer, base string) ([]st
 			return nil, err
 		}
 		_ = cmd.Process.Release()
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			if isFuseMount(target) {
 				break
 			}

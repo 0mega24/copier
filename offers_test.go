@@ -30,6 +30,7 @@ func publishOffer(t *testing.T, c *Client, p Packet) Offer {
 	}
 	return o
 }
+
 func chunkCall(t *testing.T, c *Client, method string, o Offer, index int, chunk int64, device string, data []byte) *http.Response {
 	t.Helper()
 	response, err := c.binaryRequest(context.Background(), method, chunkURL(o.ID, index, chunk, device), data)
@@ -38,6 +39,7 @@ func chunkCall(t *testing.T, c *Client, method string, o Offer, index int, chunk
 	}
 	return response
 }
+
 func statusClose(t *testing.T, r *http.Response, want int) {
 	t.Helper()
 	defer r.Body.Close()
@@ -92,7 +94,7 @@ func TestRemoteDemandIdempotencySourceMutationAndQuota(t *testing.T) {
 	ctx := context.Background()
 	file := filepath.Join(t.TempDir(), "file.bin")
 	content := bytes.Repeat([]byte{0x5a}, int(2*chunkSize))
-	if err := os.WriteFile(file, content, 0600); err != nil {
+	if err := os.WriteFile(file, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	p, err := announceFiles(ctx, []string{file})
@@ -126,7 +128,7 @@ func TestRemoteDemandIdempotencySourceMutationAndQuota(t *testing.T) {
 	statusClose(t, chunkCall(t, c, "PUT", o, 0, 0, o.Device, corrupt), 422)
 	statusClose(t, chunkCall(t, c, "PUT", o, 0, 1, receiver, data), 403)
 	// A new chunk must fail after a file changes, rather than mixing versions.
-	if err = os.WriteFile(file, bytes.Repeat([]byte{1}, len(content)), 0600); err != nil {
+	if err = os.WriteFile(file, bytes.Repeat([]byte{1}, len(content)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	statusClose(t, chunkCall(t, c, "GET", o, 0, 1, receiver, nil), 202)
@@ -238,7 +240,7 @@ func TestTransferExpiryAndCachedIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := chunkBase(r.transferDir("default", o.ID), 0, 0)
-	if err = os.WriteFile(base+".bin", []byte("corrupt"), 0600); err != nil {
+	if err = os.WriteFile(base+".bin", []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	statusClose(t, chunkCall(t, c, "GET", o, 0, 0, receiver, nil), 500)

@@ -76,6 +76,7 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
+
 func (c *NativeClipboard) command(ctx context.Context, mode string) *exec.Cmd {
 	xml, _ := json.Marshal([]string{wlrProtocol, extProtocol})
 	code := "PROTOCOL_XMLS = " + string(xml) + "\n" + waylandHelper + "\n" + nativeHelper
@@ -87,12 +88,15 @@ func (c *NativeClipboard) command(ctx context.Context, mode string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), "GDK_BACKEND="+backend)
 	return cmd
 }
+
 func (c *NativeClipboard) ReadRawPacket(ctx context.Context) (Packet, error) {
 	return c.readNative(ctx, "read")
 }
+
 func (c *NativeClipboard) ReadForCopy(ctx context.Context) (Packet, error) {
 	return c.readNative(ctx, "read-publish")
 }
+
 func (c *NativeClipboard) readNative(ctx context.Context, mode string) (Packet, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -178,12 +182,15 @@ func (c *NativeClipboard) watchOnce(ctx context.Context) error {
 	}
 	return cmd.Wait()
 }
+
 func (c *NativeClipboard) WritePacket(ctx context.Context, packet Packet) error {
 	return c.writeNative(ctx, packet, false)
 }
+
 func (c *NativeClipboard) WriteLocalPacket(ctx context.Context, packet Packet) error {
 	return c.writeNative(ctx, packet, true)
 }
+
 func (c *NativeClipboard) writeNative(ctx context.Context, packet Packet, private bool) error {
 	if !packet.valid() {
 		return fmt.Errorf("invalid clipboard bundle")
@@ -266,6 +273,7 @@ func (c *NativeClipboard) PreparePacket(ctx context.Context, packet Packet) (Pac
 	}
 	return packet, nil
 }
+
 func (c *NativeClipboard) offerClient() (*Client, error) {
 	if c.Client != nil {
 		return c.Client, nil
@@ -289,6 +297,7 @@ func prepareClipboardWrite(ctx context.Context, cb Clipboard, packet Packet) (Pa
 	}
 	return packet, nil
 }
+
 func packetTypes(p Packet) []string {
 	if len(p.Formats) == 0 {
 		return []string{p.MIME}

@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["protocols/"]
+
+[default.extend-words]
+# Ancillary data of recvmsg.
+anc = "anc"

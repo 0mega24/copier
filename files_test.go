@@ -15,17 +15,17 @@ func makeTestFiles(t *testing.T) []string {
 	t.Helper()
 	root := t.TempDir()
 	file := filepath.Join(root, "hello 世界 #.txt")
-	if err := os.WriteFile(file, []byte("file contents\x00binary"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte("file contents\x00binary"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	folder := filepath.Join(root, "folder")
-	if err := os.MkdirAll(filepath.Join(folder, "empty"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(folder, "empty"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(folder, "nested.bin"), []byte{0, 1, 255}, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(folder, "nested.bin"), []byte{0, 1, 255}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(folder, "run.sh"), []byte("#!/bin/sh\necho hi\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(folder, "run.sh"), []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return []string{file, folder}
@@ -42,7 +42,7 @@ func checkTestFiles(t *testing.T, paths []string) {
 		t.Fatalf("file = %q, %v", data, err)
 	}
 	info, err := os.Stat(filepath.Join(paths[1], "run.sh"))
-	if err != nil || info.Mode().Perm() != 0700 {
+	if err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatal("executable permission", err)
 	}
 	if info, err = os.Stat(filepath.Join(paths[1], "empty")); err != nil || !info.IsDir() {
@@ -111,7 +111,7 @@ func TestDuplicateNamesAndSourceSymlinks(t *testing.T) {
 	var names []string
 	for i := range 2 {
 		name := filepath.Join(t.TempDir(), "same.txt")
-		if err := os.WriteFile(name, fmt.Append(nil, i), 0600); err != nil {
+		if err := os.WriteFile(name, fmt.Append(nil, i), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		names = append(names, name)
