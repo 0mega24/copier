@@ -12,10 +12,13 @@ from pathlib import Path
 import socket
 import signal
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("wayland_helper", ROOT / "wayland_clipboard.py")
@@ -48,6 +51,8 @@ class FakeCompositor:
         self.listener.listen()
         self.error = None
         self.owned = {}
+        self.destroyed = []
+        self.next_offer = 0xff000000
         self.send_lock = threading.Lock()
         self.formats = {"text/plain;charset=utf-8": b"hello\0world", "image/png": b"\x89PNG\0\xff",
                         "text/html": b"<b>hello</b>", "application/x-custom": bytes(range(256))}
@@ -62,12 +67,21 @@ class FakeCompositor:
             else:
                 self.conn.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
 
+    def select(self):
+        """Announce self.formats as the new clipboard."""
+        offer = self.next_offer
+        self.next_offer += 1
+        self.objects[offer] = "offer"
+        self.send(self.device, 0, uint(offer))
+        for name in self.formats:
+            self.send(offer, 0, string(name))
+        self.send(self.device, 1, uint(offer))
+
     def run(self):
         try:
             self.conn, _ = self.listener.accept()
-            objects = {1: "display"}
+            objects = self.objects = {1: "display"}
             buffered, fds = bytearray(), []
-            next_server_id = 0xff000000
             while True:
                 try:
                     data, anc, _, _ = self.conn.recvmsg(65536, socket.CMSG_SPACE(256))
@@ -108,15 +122,9 @@ class FakeCompositor:
                         if number == 1:
                             self.send(new_id, 0, uint(0))
                     elif kind == "manager" and opcode == 1:
-                        device, seat = struct.unpack("=II", body)
-                        objects[device] = "device"
-                        offer = next_server_id
-                        next_server_id += 1
-                        objects[offer] = "offer"
-                        self.send(device, 0, uint(offer))
-                        for name in self.formats:
-                            self.send(offer, 0, string(name))
-                        self.send(device, 1, uint(offer))
+                        self.device, seat = struct.unpack("=II", body)
+                        self.objects[self.device] = "device"
+                        self.select()
                     elif kind == "manager" and opcode == 0:
                         source, = struct.unpack("=I", body)
                         objects[source] = "source"
@@ -146,11 +154,13 @@ class FakeCompositor:
                             time.sleep(0.1)
                             self.send(source, 1)
                         threading.Thread(target=cancel, daemon=True).start()
+                    elif kind == "offer" and opcode == 1:
+                        self.destroyed.append(obj)
                     elif kind == "offer" and opcode == 0:
                         name, _ = parse_string(body)
                         fd = fds.pop(0)
-                        os.write(fd, self.formats[name])
-                        os.close(fd)
+                        with os.fdopen(fd, "wb") as out:
+                            out.write(self.formats[name])
                     else:
                         raise AssertionError((kind, opcode, body))
         except Exception as exc:
@@ -198,6 +208,49 @@ class DataControlTests(unittest.TestCase):
                     compositor.thread.join(3)
                 if compositor.error:
                     raise compositor.error
+
+    def capture(self, formats):
+        """What background sync reads when an application offers these formats."""
+        with tempfile.TemporaryDirectory() as td:
+            compositor = FakeCompositor(str(Path(td) / "test-wayland"), "ext_data_control")
+            compositor.formats = formats
+            with mock.patch.dict(os.environ, XDG_RUNTIME_DIR=td, WAYLAND_DISPLAY="test-wayland"), \
+                    mock.patch.object(sys, "argv", ["helper", "read", "clipboard"]):
+                client = wl.WaylandClipboard("clipboard")
+                try:
+                    return client.capture()
+                finally:
+                    client.close()
+
+    def test_password_is_never_read(self):
+        packet = self.capture({"text/plain": b"hunter2", "x-kde-passwordManagerHint": b"secret"})
+        self.assertEqual(packet, {"mime": "application/vnd.copier.local-only", "data": ""})
+
+    def test_large_png_replaces_its_raw_copies(self):
+        png = b"\x89PNG" + bytes(17 * 1024 * 1024)
+        packet = self.capture({"image/png": png, "image/bmp": bytes(30 * 1024 * 1024), "image/tiff": b"raw"})
+        self.assertEqual(list(packet["formats"]), ["image/png"])
+        self.assertEqual(base64.b64decode(packet["formats"]["image/png"]["data"]), png)
+
+    def test_watch_reports_each_change(self):
+        code = "PROTOCOL_XMLS = %s\n%s\n%s" % (
+            json.dumps(wl.PROTOCOL_XMLS), (ROOT / "wayland_clipboard.py").read_text(), (ROOT / "native_clipboard.py").read_text())
+        with tempfile.TemporaryDirectory() as td:
+            compositor = FakeCompositor(str(Path(td) / "test-wayland"), "ext_data_control")
+            env = dict(os.environ, XDG_RUNTIME_DIR=td, WAYLAND_DISPLAY="test-wayland", GDK_BACKEND="wayland")
+            with subprocess.Popen(["python3", "-c", code, "watch", "clipboard"], env=env, stdout=subprocess.PIPE) as helper:
+                try:
+                    for _ in range(3):
+                        self.assertEqual(helper.stdout.readline(), b"changed\n")
+                        compositor.select()
+                    helper.stdout.readline()
+                finally:
+                    helper.terminate()
+            compositor.thread.join(3)
+            if compositor.error:
+                raise compositor.error
+            # A watcher that keeps old offers would leak them in the compositor.
+            self.assertGreaterEqual(len(compositor.destroyed), 3)
 
 
 if __name__ == "__main__":

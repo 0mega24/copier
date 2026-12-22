@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -30,7 +31,6 @@ func compatibility(ctx context.Context, command string, args []string) error {
 	selection := "clipboard"
 	mime := ""
 	list := false
-	newline := false
 	var words []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -125,7 +125,14 @@ func compatibility(ctx context.Context, command string, args []string) error {
 				}
 				return nil
 			}
-			return c.streamOfferFormat(ctx, o, mime, os.Stdout)
+			var data bytes.Buffer
+			if err = c.streamOfferFormat(ctx, o, mime, &data); err != nil {
+				return err
+			}
+			clip = Clip{MIME: o.MIME, Data: data.Bytes()}
+			if mime != "" {
+				clip.MIME = mime
+			}
 		}
 		if list {
 			for _, n := range packetTypes(clip.packet()) {
@@ -141,7 +148,7 @@ func compatibility(ctx context.Context, command string, args []string) error {
 			}
 			data = f.Data
 		}
-		newline = command == "wl-paste" && strings.HasPrefix(clip.MIME, "text/")
+		newline := command == "wl-paste" && strings.HasPrefix(clip.MIME, "text/")
 		for _, a := range args {
 			if a == "--no-newline" || a == "-n" {
 				newline = false
@@ -177,7 +184,7 @@ func compatibility(ctx context.Context, command string, args []string) error {
 		mime = http.DetectContentType(data)
 	}
 	packet := Packet{MIME: mime, Data: data}
-	clip, err := c.copyPacket(ctx, packet, nil)
+	clip, err := c.copyPacket(ctx, packet, nil, "")
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import shutil
 from pathlib import Path
 import socket
 import subprocess
@@ -119,9 +120,9 @@ class CLITests(unittest.TestCase):
         (folder / "nested.txt").write_text("nested file")
         self.command("copy", "--files", str(file), str(folder))
         self.assertIn(b"text/uri-list", self.command("paste", "--list-types").stdout)
-        # No source bytes are uploaded by copy or by local paste/list-types.
-        cache = Path(self.env["XDG_STATE_HOME"]) / "copier" / "relay.json.chunks"
-        self.assertEqual(list(cache.rglob("*.bin")), [])
+        # The source machine goes away before the other one reads the copy.
+        self.stop_helpers()
+        shutil.rmtree(source)
         self.env["XDG_STATE_HOME"] = str(Path(self.directory.name) / "receiver-state")
         destination = Path(self.directory.name) / "destination"
         self.command("paste", "--files", str(destination))
@@ -151,8 +152,6 @@ class CLITests(unittest.TestCase):
         if receiver.error:
             raise receiver.error
         self.assertIn("text/uri-list", receiver.owned)
-        cache = Path(self.directory.name) / "state" / "copier" / "relay.json.chunks"
-        self.assertEqual(list(cache.rglob("*.bin")), [])
         from urllib.parse import urlparse, unquote
         destination = Path(unquote(urlparse(receiver.owned["text/uri-list"].decode().strip()).path))
         self.assertNotEqual(destination, file)
@@ -170,10 +169,8 @@ class CLITests(unittest.TestCase):
         self.command("copy", "--files", str(file))
         cache = Path(self.env["XDG_STATE_HOME"]) / "copier" / "relay.json.chunks"
         self.assertEqual(list(cache.rglob("*.bin")), [])
-        metadata = json.loads(self.command("history", "--json").stdout)[-1]
-        offer = json.loads(base64.b64decode(metadata["data"]))
-        self.assertEqual(offer["entries"][0]["size"], size)
-        self.assertNotIn(str(file), json.dumps(offer))
+        copied = json.loads(self.command("history", "--json").stdout)[-1]
+        self.assertEqual((copied["type"], copied["size"], copied["files"]), ("files", size, ["large.iso"]))
         self.env["XDG_STATE_HOME"] = str(Path(self.directory.name) / "receiver-state")
         runtime = Path(self.directory.name) / "wayland"
         runtime.mkdir()
@@ -210,9 +207,32 @@ class CLITests(unittest.TestCase):
         self.assertIn(file.as_uri().encode(), receiver.owned["text/uri-list"])
         self.assertEqual(list((Path(self.directory.name) / "state" / "copier" / "relay.json.chunks").rglob("*.bin")), [])
 
-    def test_remote_source_change_is_rejected(self):
+    def test_agent_hands_proof_to_another_machine(self):
+        """A copies a screenshot and disappears; B waits for it, reads it and sees what it is."""
+        png = b"\x89PNG\r\n\x1a\n" + os.urandom(3 * 1024 * 1024)
+        self.command("copy", "--board", "agents", data=b"earlier")
+        env = dict(self.env, XDG_STATE_HOME=str(Path(self.directory.name) / "receiver-state"))
+        with subprocess.Popen([self.binary, "paste", "--board", "agents", "--after", "1"], env=env, stdout=subprocess.PIPE) as reader:
+            self.addCleanup(reader.kill)
+            self.command("copy", "--board", "agents", "--note", "login page renders", data=png)
+            self.stop_helpers()
+            self.assertEqual(reader.communicate(timeout=15)[0], png)
+        self.env = env
+        latest = json.loads(self.command("history", "--board", "agents", "--json").stdout)[-1]
+        self.assertEqual((latest["note"], latest["type"], latest["size"]), ("login page renders", "image/png", len(png)))
+        listing = self.command("history", "--board", "agents").stdout.decode()
+        self.assertRegex(listing, r"2 .*image/png +3\.0 MiB +login page renders")
+        self.command("copy", "--board", "agents", data=b"", code=1)
+
+    def test_wl_paste_ends_text_with_a_newline(self):
+        self.command("wl-copy", "text")
+        self.assertEqual(self.command("wl-paste").stdout, b"text\n")
+        self.assertEqual(self.command("wl-paste", "--no-newline").stdout, b"text")
+
+    def test_changed_source_of_a_large_copy_is_rejected(self):
         file = Path(self.directory.name) / "changes.bin"
-        file.write_bytes(b"original")
+        with file.open("wb") as out:
+            out.truncate(33 * 1024 * 1024)
         self.command("copy", "--files", str(file))
         file.write_bytes(b"modified")
         self.env["XDG_STATE_HOME"] = str(Path(self.directory.name) / "receiver-state")

@@ -133,13 +133,30 @@ func runMount(ctx context.Context, specPath string) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		// Remove deletes only an empty directory, never a mounted one.
+		_ = os.Remove(spec.Path)
+		_ = os.Remove(specPath)
+		_ = os.Remove(specPath + ".log")
+	}()
 	done := make(chan struct{})
 	go func() { server.Wait(); close(done) }()
-	select {
-	case <-ctx.Done():
-		return server.Unmount()
-	case <-done:
-		return nil
+	expired := time.NewTimer(time.Until(time.Unix(spec.Offer.Expires, 0)))
+	defer expired.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return server.Unmount()
+		case <-done:
+			return nil
+		case <-expired.C:
+			if err = server.Unmount(); err == nil {
+				return nil
+			}
+			// An application still has a file open.
+			log.Printf("expired copy is still in use: %v", err)
+			expired.Reset(time.Minute)
+		}
 	}
 }
 func isFuseMount(path string) bool {

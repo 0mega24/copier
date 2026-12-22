@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -196,9 +197,13 @@ func (c *Client) uploadJob(ctx context.Context, job ChunkJob) error {
 	if err != nil {
 		return c.failJob(ctx, job)
 	}
-	// readChunk verifies the original file's fingerprint before and after every
-	// chunk; no request may direct the source outside its registered bindings.
-	resp, err := c.binaryRequest(ctx, "PUT", chunkURL(job.Offer.ID, job.Index, job.Chunk, job.Offer.Device), data)
+	return c.uploadChunk(ctx, record.Offer, job.Index, job.Chunk, data)
+}
+
+// The data comes from readChunk, which verifies the original file's fingerprint before and
+// after every chunk; no request may direct the source outside its registered bindings.
+func (c *Client) uploadChunk(ctx context.Context, o Offer, index int, chunk int64, data []byte) error {
+	resp, err := c.binaryRequest(ctx, "PUT", chunkURL(o.ID, index, chunk, o.Device), data)
 	if err != nil {
 		return err
 	}
@@ -215,6 +220,58 @@ func (c *Client) uploadJob(ctx context.Context, job ChunkJob) error {
 	}
 	return nil
 }
+
+// deliver makes the bytes of a copy from this device readable elsewhere. Small copies go to the
+// relay now, so a reader does not need this machine to be awake. The agent serves the others.
+func (c *Client) deliver(ctx context.Context, p Packet) (onRelay bool, err error) {
+	if p.MIME != offerMIME {
+		return true, nil
+	}
+	o, err := packetOffer(p)
+	if err != nil {
+		return false, err
+	}
+	device, err := deviceID()
+	if err != nil {
+		return false, err
+	}
+	if o.Device != device {
+		return true, nil
+	}
+	if o.size() <= maxClip && len(o.Entries) <= maxEagerEntries {
+		if err = c.upload(ctx, o); err == nil {
+			return true, nil
+		}
+	}
+	return false, errors.Join(err, c.ensureAgent())
+}
+func (c *Client) upload(ctx context.Context, o Offer) error {
+	for i, e := range o.Entries {
+		if e.Dir {
+			continue
+		}
+		for chunk := int64(0); chunk == 0 || chunk*chunkSize < e.Size; chunk++ {
+			data, err := c.readChunk(ctx, o, i, chunk)
+			if err != nil {
+				return err
+			}
+			if err = c.uploadChunk(ctx, o, i, chunk, data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (c *Client) reportDelivery(ctx context.Context, p Packet) {
+	onRelay, err := c.deliver(ctx, p)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "copier: the relay does not have the bytes yet:", err)
+	}
+	if !onRelay {
+		fmt.Fprintln(os.Stderr, "copier: keep this machine on until the copy is pasted")
+	}
+}
+
 func (c *Client) failJob(ctx context.Context, job ChunkJob) error {
 	resp, err := c.binaryRequest(ctx, "POST", chunkURL(job.Offer.ID, job.Index, job.Chunk, job.Offer.Device), nil)
 	if err != nil {
@@ -239,11 +296,9 @@ func (c *Client) agentStep(ctx context.Context) error {
 		return err
 	}
 	for _, job := range jobs {
-		if err = c.uploadJob(ctx, job); err != nil {
-			return err
-		}
+		err = errors.Join(err, c.uploadJob(ctx, job))
 	}
-	return nil
+	return err
 }
 func (c *Client) runAgent(ctx context.Context) error {
 	device, err := deviceID()
@@ -263,14 +318,24 @@ func (c *Client) runAgent(ctx context.Context) error {
 	}
 	defer os.Remove(pidPath)
 	fmt.Fprintln(os.Stderr, "source agent active; file/clipboard bytes are served only for remote read requests")
+	clean := time.NewTicker(cleanInterval)
+	defer clean.Stop()
 	for {
+		delay := 5 * time.Millisecond
 		if err = c.agentStep(ctx); err != nil && ctx.Err() == nil {
+			var api *APIError
+			if errors.As(err, &api) && (api.Status == 401 || api.Status == 403) {
+				return err // Exit to free the lock for an agent with the new token.
+			}
 			fmt.Fprintln(os.Stderr, "source agent waiting:", err)
+			delay = 2 * time.Second
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(5 * time.Millisecond):
+		case <-clean.C:
+			cleanState()
+		case <-time.After(delay):
 		}
 	}
 }
@@ -424,22 +489,6 @@ func (c *Client) extractOffer(ctx context.Context, o Offer, destination string) 
 		paths[i] = filepath.Join(full, name)
 	}
 	return paths, nil
-}
-func (c *Client) resolveOffer(ctx context.Context, o Offer) (Packet, error) {
-	if o.Kind != "clipboard" {
-		return Packet{}, fmt.Errorf("use paste --files or paste --local for file objects")
-	}
-	formats := map[string]Format{}
-	for i, e := range o.Entries {
-		var out boundedBuffer
-		out.max = maxClip
-		if err := c.copyEntry(ctx, o, i, &out); err != nil {
-			return Packet{}, err
-		}
-		formats[e.Name] = Format{Data: out.Bytes(), Type: e.Type, Bits: e.Bits}
-	}
-	f := formats[o.MIME]
-	return Packet{MIME: o.MIME, Data: f.Data, Formats: formats}, nil
 }
 func (c *Client) streamOfferFormat(ctx context.Context, o Offer, name string, w io.Writer) error {
 	if o.Kind != "clipboard" {

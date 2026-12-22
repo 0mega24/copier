@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -163,13 +165,13 @@ func TestChunkCacheSurvivesRestartAndHistoryChange(t *testing.T) {
 	if err = c.agentStep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := newRelay(r.path, r.token)
+	reloaded, err := newRelay(r.path, testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(reloaded)
 	defer server.Close()
-	fresh, err := newClient(Config{server.URL, r.token, "default"}, false)
+	fresh, err := newClient(Config{server.URL, testToken, "default"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,5 +271,74 @@ func TestOfferMetadataNeverIncludesAbsoluteSourcePaths(t *testing.T) {
 	var value map[string]any
 	if err = json.Unmarshal(p.Data, &value); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The reader gets small copies after the source machine is gone, because no agent runs here.
+func TestSmallCopyOutlivesItsSource(t *testing.T) {
+	_, c := fixture(t)
+	ctx := context.Background()
+	packet, err := announceFiles(ctx, makeTestFiles(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip, err := c.copyPacket(ctx, packet, nil, "login test passed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clip.Note != "login test passed" {
+		t.Fatalf("note = %q", clip.Note)
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir()) // Another machine.
+	offer, err := packetOffer(clip.packet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	paths, err := c.extractOffer(ctx, offer, filepath.Join(t.TempDir(), "received"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkTestFiles(t, paths)
+}
+
+func TestAgentStopsWhenItsTokenIsRejected(t *testing.T) {
+	_, c := fixture(t)
+	c.config.Token = "a-token-that-was-replaced"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var api *APIError
+	if err := c.runAgent(ctx); !errors.As(err, &api) || api.Status != 401 {
+		t.Fatalf("runAgent() = %v, want the 401 at once", err)
+	}
+}
+
+func TestExpiredMountGoesAway(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("needs /dev/fuse")
+	}
+	if _, err := exec.LookPath("fusermount3"); err != nil {
+		t.Skip("needs fusermount3")
+	}
+	_, c := fixture(t)
+	packet, err := announceFiles(context.Background(), makeTestFiles(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer, _ := packetOffer(packet)
+	offer.Expires = time.Now().Add(time.Second).Unix()
+	target := t.TempDir()
+	spec := filepath.Join(t.TempDir(), "mount.json")
+	if err = saveJSON(spec, MountSpec{Offer: offer, Path: target, Config: c.config}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err = runMount(ctx, spec); err != nil || ctx.Err() != nil {
+		t.Fatalf("runMount() = %v, context %v; want an exit at expiry", err, ctx.Err())
+	}
+	if _, err = os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("mount directory still exists: %v", err)
 	}
 }

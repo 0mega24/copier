@@ -20,6 +20,9 @@ const chunkSize = int64(1 << 20)
 const maxOfferBytes = int64(16 << 30)
 const offerLifetime = 24 * time.Hour
 
+// maxEagerEntries bounds the requests that one copy makes before it returns.
+const maxEagerEntries = 256
+
 type OfferEntry struct {
 	Path string `json:"path"`
 	Dir  bool   `json:"dir,omitempty"`
@@ -38,6 +41,15 @@ type Offer struct {
 	Entries []OfferEntry `json:"entries"`
 	Expires int64        `json:"expires"`
 }
+
+func (o Offer) size() int64 {
+	var n int64
+	for _, e := range o.Entries {
+		n += e.Size
+	}
+	return n
+}
+
 type Fingerprint struct {
 	Device uint64 `json:"dev"`
 	Inode  uint64 `json:"ino"`
@@ -314,9 +326,9 @@ func announcePacket(ctx context.Context, p Packet) (Packet, error) {
 	if p.MIME == localOnlyMIME {
 		return p, nil
 	}
-	if isFileBundle(p) {
+	if p.size() == 0 {
 		return p, nil
-	} // Preserve existing ZIP history.
+	}
 	if p.MIME == offerMIME {
 		_, err := packetOffer(p)
 		return p, err

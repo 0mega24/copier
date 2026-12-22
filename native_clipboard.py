@@ -109,6 +109,8 @@ def capture():
     atoms = C.cast(targets, C.POINTER(C.c_void_p))
     names = [atom_name(gdk, glib, atoms[i]) for i in range(count.value)]
     glib.g_free(targets)
+    if PASSWORD_HINT in names and sys.argv[1] != "read-publish":
+        return {"mime": LOCAL_ONLY_MIME, "data": ""}
     if LOCAL_ONLY_MIME in names and sys.argv[1] != "read-publish":
         data = gtk.gtk_clipboard_wait_for_contents(cb, gdk.gdk_atom_intern(LOCAL_ONLY_MIME.encode(), 0))
         if not data:
@@ -137,7 +139,7 @@ def capture():
             gtk.gtk_selection_data_free(data)
     before = generation[0]
     formats, size = {}, 0
-    for name in sorted(set(names) - SKIP - {LOCAL_ONLY_MIME}):
+    for name in shareable(sorted(set(names) - SKIP - {LOCAL_ONLY_MIME})):
         atom = gdk.gdk_atom_intern(name.encode(), 0)
         data = gtk.gtk_clipboard_wait_for_contents(cb, atom)
         if not data:
@@ -171,12 +173,24 @@ def capture():
         raise RuntimeError("clipboard owner changed during capture; retry")
     preferred = next((x for x in ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
                                   "image/png", "text/html") if x in formats), sorted(formats)[0])
-    packet = {"mime": preferred, "data": formats[preferred]["data"], "formats": formats}
-    # The primary payload is duplicated for convenient stdin/stdout use, and is
-    # included in the same total limit the relay enforces.
-    if size + len(base64.b64decode(packet["data"])) > MAX:
-        raise RuntimeError("clipboard bundle including default representation exceeds 32 MiB")
-    return packet
+    return {"mime": preferred, "formats": formats}
+
+
+def watch():
+    gtk, _, _, cb = init()
+    gobject = library("gobject-2.0")
+    gobject.g_signal_connect_data.argtypes = [C.c_void_p, C.c_char_p, C.c_void_p,
+                                             C.c_void_p, C.c_void_p, C.c_int]
+    gobject.g_signal_connect_data.restype = C.c_ulong
+    @C.CFUNCTYPE(None, C.c_void_p, C.c_void_p, C.c_void_p)
+    def changed(_cb, _event, _user):
+        try:
+            print("changed", flush=True)
+        except OSError:
+            os._exit(0)  # sync is gone
+    gobject.g_signal_connect_data(cb, b"owner-change", changed, None, None, 0)
+    changed(None, None, None)
+    gtk.gtk_main()
 
 
 class Entry(C.Structure):
@@ -235,6 +249,13 @@ def main():
     if sys.argv[1] in ("read", "read-publish"):
         print(json.dumps(capture_backend()))
         return
+    if sys.argv[1] == "watch":
+        clipboard = wayland(watching=True)
+        if clipboard:
+            clipboard.watch()
+        else:
+            watch()
+        return
     packet = json.load(sys.stdin)
     read_fd, write_fd = os.pipe()
     pid = os.fork()
@@ -265,37 +286,38 @@ def main():
     os._exit(0)
 
 
+def wayland(watching=False):
+    """The Wayland clipboard, or None when only the X11 path can work."""
+    if os.environ.get("GDK_BACKEND") != "wayland":
+        return None
+    try:
+        return WaylandClipboard(sys.argv[2], watching)
+    except ProtocolUnavailable:
+        if not os.environ.get("DISPLAY"):
+            raise
+        os.environ["GDK_BACKEND"] = "x11"
+        return None
+
+
 def capture_backend():
-    if os.environ.get("GDK_BACKEND") == "wayland":
-        try:
-            clipboard = WaylandClipboard(sys.argv[2])
-        except ProtocolUnavailable:
-            if not os.environ.get("DISPLAY"):
-                raise
-            os.environ["GDK_BACKEND"] = "x11"
-        else:
-            try:
-                return clipboard.capture()
-            finally:
-                clipboard.close()
-    return capture()
+    clipboard = wayland()
+    if not clipboard:
+        return capture()
+    try:
+        return clipboard.capture()
+    finally:
+        clipboard.close()
 
 
 def own_backend(packet, ready_fd):
-    if os.environ.get("GDK_BACKEND") == "wayland":
-        try:
-            clipboard = WaylandClipboard(sys.argv[2])
-        except ProtocolUnavailable:
-            if not os.environ.get("DISPLAY"):
-                raise
-            os.environ["GDK_BACKEND"] = "x11"
-        else:
-            try:
-                clipboard.own(packet, ready_fd)
-                return
-            finally:
-                clipboard.close()
-    own(packet, ready_fd)
+    clipboard = wayland()
+    if not clipboard:
+        own(packet, ready_fd)
+        return
+    try:
+        clipboard.own(packet, ready_fd)
+    finally:
+        clipboard.close()
 
 
 if __name__ == "__main__":

@@ -7,11 +7,23 @@ keyboard input is needed. Unsupported compositors may use the GTK XWayland path.
 import ctypes as C
 import ctypes.util
 import os
+import re
 import select
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+
+
+PASSWORD_HINT = "x-kde-passwordManagerHint"
+BULKY_IMAGE = re.compile(r"image/.*(bmp|tiff|ico|win-bitmap|portable)", re.IGNORECASE)
+
+
+def shareable(names):
+    """PNG stands for the raw formats of the same picture, which can be 30 times larger."""
+    if "image/png" in names:
+        return [name for name in names if not BULKY_IMAGE.match(name)]
+    return names
 
 
 class ProtocolUnavailable(RuntimeError):
@@ -33,7 +45,8 @@ WLInterface._fields_ = [("name", C.c_char_p), ("version", C.c_int),
 
 
 class WaylandClipboard:
-    def __init__(self, selection):
+    def __init__(self, selection, watching=False):
+        self.watching = watching
         self.lib = C.CDLL(ctypes.util.find_library("wayland-client") or "libwayland-client.so.0")
         self.keep, self.callbacks, self.offers, self.globals = [], [], {}, {}
         self.selection, self.current, self.generation, self.cancelled = selection, None, 0, False
@@ -144,6 +157,8 @@ class WaylandClipboard:
             raise self.error
 
     def offer_event(self, proxy):
+        if self.watching:
+            return
         self.offers[proxy] = []
         self.listen(proxy, [(lambda name: self.offers[proxy].append(name.decode()), [C.c_char_p])])
 
@@ -151,11 +166,30 @@ class WaylandClipboard:
         if self.selection == "clipboard":
             self.current = proxy
             self.generation += 1
+        self.drop(proxy)
 
     def primary_event(self, proxy):
         if self.selection == "primary":
             self.current = proxy
             self.generation += 1
+        self.drop(proxy)
+
+    def drop(self, proxy):
+        """A watcher lives long and reads nothing, so it destroys each offer at once."""
+        if self.watching and proxy:
+            version = self.lib.wl_proxy_get_version(proxy)
+            self.lib.wl_proxy_marshal_flags(proxy, 1, None, version, 1)
+
+    def watch(self):
+        reported = None
+        while True:
+            if self.generation != reported:
+                reported = self.generation
+                print("changed", flush=True)
+            if self.lib.wl_display_dispatch(self.display) < 0:
+                raise RuntimeError("Wayland connection lost")
+            if self.error:
+                raise self.error
 
     def finished(self):
         self.error = RuntimeError("compositor revoked data-control access")
@@ -168,12 +202,14 @@ class WaylandClipboard:
         names = sorted(set(self.offers[self.current]))
         offer_mime = "application/vnd.copier.offer+json"
         local_mime = "application/vnd.copier.local-only"
+        if PASSWORD_HINT in names and sys.argv[1] != "read-publish":
+            return {"mime": local_mime, "data": ""}
         if local_mime in names and sys.argv[1] != "read-publish":
             names = [local_mime]
         elif offer_mime in names:
             names = [offer_mime]
         else:
-            names = [name for name in names if name != local_mime]
+            names = shareable([name for name in names if name != local_mime])
         if not names or len(names) > 128:
             raise RuntimeError("clipboard advertises no targets or too many targets")
         formats, size = {}, 0
@@ -210,9 +246,7 @@ class WaylandClipboard:
         if names == [local_mime]:
             return {"mime": local_mime, "data": formats[local_mime]["data"]}
         preferred = next((n for n in ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "image/png", "text/html") if n in formats), names[0])
-        if size + len(base64.b64decode(formats[preferred]["data"])) > MAX:
-            raise RuntimeError("clipboard bundle exceeds 32 MiB including default representation")
-        return {"mime": preferred, "data": formats[preferred]["data"], "formats": formats}
+        return {"mime": preferred, "formats": formats}
 
     def own(self, packet, ready_fd):
         formats = packet.get("formats") or {packet["mime"]: {"data": packet["data"], "bits": 8, "type": packet["mime"]}}

@@ -68,8 +68,8 @@ func (s *Relay) offerForTransfer(board, id string) (Offer, error) {
 	return o, fmt.Errorf("offer is no longer retained")
 }
 
-// Called after bearer authentication. Data only enters this cache in response
-// to a remote device's read request, never in response to clipboard metadata.
+// Called after bearer authentication. Only the device that made an offer can
+// upload its data: small copies at once, larger ones when another device reads them.
 func (s *Relay) handleChunks(w http.ResponseWriter, r *http.Request, parts []string) bool {
 	if len(parts) < 4 || parts[0] != "v1" || parts[1] != "boards" || !namePattern.MatchString(parts[2]) {
 		return false
@@ -114,14 +114,7 @@ func (s *Relay) handleChunks(w http.ResponseWriter, r *http.Request, parts []str
 		}
 		jobs := loadJobs()
 		if len(jobs) == 0 && r.URL.Query().Get("wait") == "1" {
-			signal := s.jobsChanged
-			s.mu.Unlock()
-			select {
-			case <-r.Context().Done():
-			case <-time.After(5 * time.Second):
-			case <-signal:
-			}
-			s.mu.Lock()
+			s.waitLocked(r.Context())
 			jobs = loadJobs()
 		}
 		respond(w, 200, jobs)
@@ -218,8 +211,7 @@ func (s *Relay) handleChunks(w http.ResponseWriter, r *http.Request, parts []str
 				respond(w, 500, map[string]string{"error": "could not persist chunk request"})
 				return true
 			}
-			close(s.jobsChanged)
-			s.jobsChanged = make(chan struct{})
+			s.wakeLocked()
 		}
 		respond(w, 202, map[string]string{"status": "waiting for source device"})
 		return true
@@ -268,10 +260,6 @@ func (s *Relay) handleChunks(w http.ResponseWriter, r *http.Request, parts []str
 		if info, err := os.Stat(base + ".bin"); err == nil {
 			existing = info.Size()
 		}
-		if jobErr != nil {
-			respond(w, 403, map[string]string{"error": "no matching source request"})
-			return true
-		}
 		if s.chunkBytes+length-existing > s.chunkQuota {
 			respond(w, 507, map[string]string{"error": "relay chunk cache quota exceeded"})
 			return true
@@ -293,39 +281,6 @@ func (s *Relay) handleChunks(w http.ResponseWriter, r *http.Request, parts []str
 		respond(w, 405, map[string]string{"error": "method not allowed"})
 		return true
 	}
-}
-
-func saveBytes(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".chunk-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if err = f.Chmod(0600); err != nil {
-		return err
-	}
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
 }
 
 func (s *Relay) cleanChunksLocked() error {

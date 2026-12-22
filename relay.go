@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -9,15 +10,22 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const maxClip = 32 << 20
 const historyLimit = 100
 const historyBytes = 128 << 20
+const minToken = 16
+const maxNote = 500
+
+// longPoll stays below the client's 10 s request timeout.
+const longPoll = 5 * time.Second
 
 type Format struct {
 	Data []byte `json:"data"`
@@ -30,8 +38,12 @@ type Packet struct {
 	Formats map[string]Format `json:"formats,omitempty"`
 }
 
+// Data repeats the default format, so it counts only when there is no format list.
 func (p Packet) size() int {
-	n := len(p.Data)
+	if len(p.Formats) == 0 {
+		return len(p.Data)
+	}
+	n := 0
 	for _, f := range p.Formats {
 		n += len(f.Data)
 	}
@@ -49,14 +61,6 @@ func (p Packet) valid() bool {
 	if len(p.Formats) > 0 {
 		f, ok := p.Formats[p.MIME]
 		if !ok || !equalBytes(f.Data, p.Data) {
-			return false
-		}
-	}
-	if isFileBundle(p) {
-		if len(p.Formats) != 0 {
-			return false
-		}
-		if _, err := inspectFileArchive(p.Data); err != nil {
 			return false
 		}
 	}
@@ -84,6 +88,7 @@ type Clip struct {
 	ID       string            `json:"id"`
 	Base     uint64            `json:"base"`
 	Origin   string            `json:"origin"`
+	Note     string            `json:"note,omitempty"`
 	MIME     string            `json:"mime"`
 	Data     []byte            `json:"data"`
 	Formats  map[string]Format `json:"formats,omitempty"`
@@ -94,6 +99,7 @@ type Write struct {
 	ID      string            `json:"id"`
 	Base    uint64            `json:"base"`
 	Origin  string            `json:"origin"`
+	Note    string            `json:"note,omitempty"`
 	MIME    string            `json:"mime"`
 	Data    []byte            `json:"data"`
 	Formats map[string]Format `json:"formats,omitempty"`
@@ -108,14 +114,60 @@ type Database struct {
 type Relay struct {
 	mu                     sync.Mutex
 	db                     Database
-	path, token            string
+	path                   string
+	grants                 []grant
 	chunkBytes, chunkQuota int64
 	lastChunkCleanup       time.Time
-	jobsChanged            chan struct{}
+	changed                chan struct{}
 }
 
-func newRelay(path, token string) (*Relay, error) {
-	r := &Relay{path: path, token: token, db: Database{Boards: map[string]Board{}}, chunkQuota: 20 << 30, jobsChanged: make(chan struct{})}
+// grant is one access token. No boards means every board.
+type grant struct {
+	hash   [sha256.Size]byte
+	boards []string
+}
+
+func (g grant) allows(board string) bool {
+	return len(g.boards) == 0 || slices.Contains(g.boards, board)
+}
+
+// parseGrants reads one "TOKEN [BOARD,BOARD...]" per line.
+func parseGrants(text string) ([]grant, error) {
+	var grants []grant
+	for line := range strings.Lines(text) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if len(fields) > 2 {
+			return nil, fmt.Errorf("token file: want TOKEN [BOARD,BOARD...] on each line")
+		}
+		if len(fields[0]) < minToken {
+			return nil, fmt.Errorf("token file: a token needs at least %d characters (copier token)", minToken)
+		}
+		g := grant{hash: sha256.Sum256([]byte(fields[0]))}
+		if len(fields) == 2 {
+			g.boards = strings.Split(fields[1], ",")
+			for _, board := range g.boards {
+				if !namePattern.MatchString(board) {
+					return nil, fmt.Errorf("token file: invalid board name %q", board)
+				}
+			}
+		}
+		grants = append(grants, g)
+	}
+	if len(grants) == 0 {
+		return nil, fmt.Errorf("set COPIER_TOKEN or --token-file (copier token makes a token)")
+	}
+	return grants, nil
+}
+
+func newRelay(path, tokens string) (*Relay, error) {
+	grants, err := parseGrants(tokens)
+	if err != nil {
+		return nil, err
+	}
+	r := &Relay{path: path, grants: grants, db: Database{Boards: map[string]Board{}}, chunkQuota: 20 << 30, changed: make(chan struct{})}
 	if err := loadJSON(path, &r.db); err != nil && !errors.Is(err, io.EOF) && !isNotExist(err) {
 		return nil, err
 	}
@@ -151,14 +203,49 @@ func respond(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// authorize compares with every token, so the time does not tell which one matched.
+func (s *Relay) authorize(header string) (grant, bool) {
+	token, ok := strings.CutPrefix(header, "Bearer ")
+	given := sha256.Sum256([]byte(token))
+	var match grant
+	found := false
+	for _, g := range s.grants {
+		if subtle.ConstantTimeCompare(given[:], g.hash[:]) == 1 {
+			match, found = g, true
+		}
+	}
+	return match, ok && found
+}
+
+// wakeLocked ends every long poll, so its caller looks again.
+func (s *Relay) wakeLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// waitLocked releases the lock until something changes or the long poll ends.
+func (s *Relay) waitLocked(ctx context.Context) {
+	changed := s.changed
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+	case <-time.After(longPoll):
+	case <-changed:
+	}
+	s.mu.Lock()
+}
+
 func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	given := sha256.Sum256([]byte(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")))
-	expected := sha256.Sum256([]byte(s.token))
-	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || subtle.ConstantTimeCompare(given[:], expected[:]) != 1 {
+	access, ok := s.authorize(r.Header.Get("Authorization"))
+	if !ok {
 		respond(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) > 2 && !access.allows(parts[2]) {
+		respond(w, 403, map[string]string{"error": "this token has no access to the board"})
+		return
+	}
 	if s.handleChunks(w, r, parts) {
 		return
 	}
@@ -169,6 +256,9 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := parts[2]
 	if r.Method == "GET" {
 		s.mu.Lock()
+		if after, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64); err == nil && latest(s.db.Boards[name]).Revision <= after {
+			s.waitLocked(r.Context())
+		}
 		board := s.db.Boards[name]
 		epoch := s.db.Epoch
 		s.mu.Unlock()
@@ -208,7 +298,7 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = fmt.Errorf("trailing JSON")
 		}
 	}
-	if err != nil || req.MIME == localOnlyMIME || !idPattern.MatchString(req.ID) || !req.packet().valid() || len(req.Origin) > 128 {
+	if err != nil || req.MIME == localOnlyMIME || !idPattern.MatchString(req.ID) || !req.packet().valid() || len(req.Origin) > 128 || len(req.Note) > maxNote || strings.ContainsFunc(req.Note, unicode.IsControl) {
 		respond(w, 400, map[string]string{"error": "invalid write (maximum bundle 32 MiB, 128 formats)"})
 		return
 	}
@@ -224,7 +314,7 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check idempotency before the base revision: a committed retry has an old base.
 	for _, c := range board.Clips {
 		if c.ID == req.ID {
-			if c.Base != req.Base || c.Origin != req.Origin || !equalPackets(c.packet(), req.packet()) {
+			if c.Base != req.Base || c.Origin != req.Origin || c.Note != req.Note || !equalPackets(c.packet(), req.packet()) {
 				respond(w, 422, map[string]string{"error": "request ID reused with different content"})
 				return
 			}
@@ -245,7 +335,7 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, 507, map[string]string{"error": "board limit reached"})
 		return
 	}
-	c := Clip{Epoch: s.db.Epoch, Revision: current.Revision + 1, ID: req.ID, Base: req.Base, Origin: req.Origin, MIME: req.MIME, Data: req.Data, Formats: req.Formats, Created: time.Now().UTC()}
+	c := Clip{Epoch: s.db.Epoch, Revision: current.Revision + 1, ID: req.ID, Base: req.Base, Origin: req.Origin, Note: req.Note, MIME: req.MIME, Data: req.Data, Formats: req.Formats, Created: time.Now().UTC()}
 	clips := append(append([]Clip(nil), board.Clips...), c)
 	size := 0
 	start := len(clips)
@@ -267,5 +357,6 @@ func (s *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.db = next
+	s.wakeLocked()
 	respond(w, 201, c)
 }

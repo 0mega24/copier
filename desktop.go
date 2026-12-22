@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +37,10 @@ type Clipboard interface {
 type NativeClipboard struct {
 	Backend, Selection, FileDir string
 	Client                      *Client
+
+	mu              sync.Mutex
+	watching, stale bool
+	cached          Packet
 }
 
 func nativeClipboard(backend, selection string) (*NativeClipboard, error) {
@@ -102,17 +108,75 @@ func (c *NativeClipboard) readNative(ctx context.Context, mode string) (Packet, 
 	if err := json.Unmarshal(out.Bytes(), &packet); err != nil {
 		return packet, err
 	}
+	if len(packet.Formats) > 0 {
+		packet.Data = packet.Formats[packet.MIME].Data
+	}
 	if !packet.valid() {
 		return packet, fmt.Errorf("invalid native bundle")
 	}
 	return packet, nil
 }
+
+// ReadPacket returns the last copy without a new read while watch reports no change.
 func (c *NativeClipboard) ReadPacket(ctx context.Context) (Packet, error) {
-	raw, err := c.ReadRawPacket(ctx)
-	if err != nil {
-		return raw, err
+	c.mu.Lock()
+	if c.watching && !c.stale {
+		defer c.mu.Unlock()
+		return c.cached, nil
 	}
-	return announcePacket(ctx, raw)
+	c.stale = false
+	c.mu.Unlock()
+	packet, err := c.ReadRawPacket(ctx)
+	if err == nil {
+		packet, err = announcePacket(ctx, packet)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.stale = true
+		return Packet{}, err
+	}
+	c.cached = packet
+	return packet, nil
+}
+
+func (c *NativeClipboard) setWatch(watching bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watching, c.stale = watching, true
+}
+
+// watch keeps one helper that prints a line for each clipboard change, so an idle desktop does
+// not start Python for every poll. While it is down, ReadPacket reads every time.
+func (c *NativeClipboard) watch(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := c.watchOnce(ctx)
+		c.setWatch(false)
+		if ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "clipboard watch stopped, trying again:", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (c *NativeClipboard) watchOnce(ctx context.Context) error {
+	cmd := c.command(ctx, "watch")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	lines := bufio.NewScanner(out)
+	for lines.Scan() {
+		c.setWatch(true)
+	}
+	return cmd.Wait()
 }
 func (c *NativeClipboard) WritePacket(ctx context.Context, packet Packet) error {
 	return c.writeNative(ctx, packet, false)
@@ -166,6 +230,11 @@ func (c *NativeClipboard) writeNative(ctx context.Context, packet Packet, privat
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.stale = true // The next read must see this write, also before the watch reports it.
+	}()
 	return cmd.Run()
 }
 
@@ -195,7 +264,7 @@ func (c *NativeClipboard) PreparePacket(ctx context.Context, packet Packet) (Pac
 		prepared.Formats[offerMIME] = Format{Data: packet.Data, Type: offerMIME, Bits: 8}
 		return prepared, nil
 	}
-	return prepareDesktopFilesIn(ctx, packet, c.FileDir)
+	return packet, nil
 }
 func (c *NativeClipboard) offerClient() (*Client, error) {
 	if c.Client != nil {
@@ -235,9 +304,7 @@ func packetTypes(p Packet) []string {
 // Match the representations and preferred target produced by the native owner,
 // so aliases added for plain CLI text do not get copied back as a new event.
 func desktopProjection(p Packet) Packet {
-	// Native reads repackage materialized files as the same deterministic archive,
-	// rather than comparing machine-specific URI paths or advertising ZIP data.
-	if isFileBundle(p) || p.MIME == offerMIME {
+	if p.MIME == offerMIME {
 		return p
 	}
 	if len(p.Formats) == 0 {
@@ -273,6 +340,7 @@ type Syncer struct {
 	clipboard Clipboard
 	path      string
 	state     SyncState
+	problem   string
 }
 
 func syncPath(c *Client, backend, selection string) string {
@@ -280,14 +348,31 @@ func syncPath(c *Client, backend, selection string) string {
 }
 func (s *Syncer) save() error { return saveJSON(s.path, s.state) }
 
-func (s *Syncer) step(ctx context.Context) error {
+// readLocal returns the desktop copy and if it may be shared. An empty, private or unreadable
+// clipboard is not shared, and it does not stop copies from other machines.
+func (s *Syncer) readLocal(ctx context.Context) (Packet, bool) {
 	local, err := s.clipboard.ReadPacket(ctx)
 	if err != nil {
-		return err
+		if s.problem != err.Error() && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "this copy is not shared: %v\n", err)
+		}
+		s.problem = err.Error()
+		return Packet{MIME: localOnlyMIME, Data: []byte(s.problem)}, false
 	}
-	if local.MIME == localOnlyMIME {
-		return nil
-	}
+	s.problem = ""
+	return local, local.MIME != localOnlyMIME && local.size() > 0
+}
+
+// adopt records a revision that the relay and the desktop both hold.
+func (s *Syncer) adopt(revision uint64, packet Packet) error {
+	s.state.Revision = revision
+	s.state.Last = packet
+	s.state.Pending = nil
+	return s.save()
+}
+
+func (s *Syncer) step(ctx context.Context) error {
+	local, share := s.readLocal(ctx)
 	if !s.state.Ready {
 		remote, err := s.client.get(ctx, 0)
 		if err != nil {
@@ -298,49 +383,38 @@ func (s *Syncer) step(ctx context.Context) error {
 		s.state = SyncState{Epoch: remote.Epoch, Ready: true, Revision: remote.Revision, Last: local}
 		return s.save()
 	}
-	newPending := false
-	if s.state.Pending == nil && !equalPackets(local, s.state.Last) {
+	if share && s.state.Pending == nil && !equalPackets(local, s.state.Last) {
 		s.state.Pending = &Write{Epoch: s.state.Epoch, ID: newID(), Base: s.state.Revision, Origin: origin(), MIME: local.MIME, Data: local.Data, Formats: local.Formats}
 		if err := s.save(); err != nil {
 			return err
 		}
-		newPending = true
 	}
 	if s.state.Pending != nil {
-		if s.state.Pending.MIME == offerMIME {
-			if err := s.client.ensureAgent(); err != nil {
-				return err
-			}
-		}
 		// A prior attempt to persist may have failed while the pending operation
 		// remained in memory. Never send until this snapshot is durably saved.
 		if err := s.save(); err != nil {
 			return err
 		}
-		if newPending {
-			// A local CLI copy may have already updated both the relay and the
-			// desktop. Adopt that matching head instead of creating a false conflict
-			// or echoing it. Existing pending operations always retain their IDs.
-			head, err := s.client.get(ctx, 0)
-			if err != nil {
-				return err
-			}
-			if head.Epoch == s.state.Epoch && head.Revision >= s.state.Revision && head.Revision > 0 && equalPackets(local, desktopProjection(head.packet())) {
-				s.state.Revision = head.Revision
-				s.state.Last = local
-				s.state.Pending = nil
-				return s.save()
-			}
-		}
 		pending := *s.state.Pending
 		remote, err := s.client.put(ctx, pending)
+		var conflict *Conflict
+		if errors.As(err, &conflict) && conflict.Current.Epoch == s.state.Epoch {
+			current := conflict.Current
+			if equalPackets(pending.packet(), desktopProjection(current.packet())) {
+				return s.adopt(current.Revision, pending.packet()) // A local CLI copy got there first.
+			}
+			// The newest copy wins. The other one stays in the relay's history.
+			s.state.Pending.ID = newID()
+			s.state.Pending.Base = current.Revision
+			return s.save()
+		}
 		if err != nil {
 			return err
 		}
-		s.state.Revision = remote.Revision
-		s.state.Last = pending.packet()
-		s.state.Pending = nil
-		if err := s.save(); err != nil {
+		if _, err = s.client.deliver(ctx, pending.packet()); err != nil {
+			fmt.Fprintln(os.Stderr, "the relay does not have the bytes yet:", err)
+		}
+		if err := s.adopt(remote.Revision, pending.packet()); err != nil {
 			return err
 		}
 		// Sample again on the next iteration, because the desktop could have changed
@@ -360,28 +434,21 @@ func (s *Syncer) step(ctx context.Context) error {
 	if remote.Revision == s.state.Revision {
 		return nil
 	}
-	// Materialize file bundles before the final clipboard recheck, so extracting
-	// a directory tree does not extend the desktop ownership race window.
+	// Mount file offers before the final clipboard recheck, so a slow mount does not extend
+	// the desktop ownership race window.
 	pastePacket, err := prepareClipboardWrite(ctx, s.clipboard, remote.packet())
 	if err != nil {
 		return err
 	}
 	// Recheck after network I/O. If an application copied something during the
 	// fetch, keep that local copy and let the next iteration attempt its CAS write.
-	now, err := s.clipboard.ReadPacket(ctx)
-	if err != nil {
-		return err
-	}
-	if !equalPackets(local, now) {
+	if now, _ := s.readLocal(ctx); !equalPackets(local, now) {
 		return nil
 	}
 	if err = s.clipboard.WritePacket(ctx, pastePacket); err != nil {
 		return err
 	}
-	s.state.Revision = remote.Revision
-	s.state.Last = desktopProjection(remote.packet())
-	s.state.Epoch = remote.Epoch
-	return s.save()
+	return s.adopt(remote.Revision, desktopProjection(remote.packet()))
 }
 
 func runSync(ctx context.Context, c *Client, cb Clipboard, path string, interval time.Duration, resolve string) error {
@@ -441,6 +508,11 @@ func runSync(ctx context.Context, c *Client, cb Clipboard, path string, interval
 			return err
 		}
 	}
+	if native, ok := cb.(*NativeClipboard); ok {
+		go native.watch(ctx)
+	}
+	clean := time.NewTicker(cleanInterval)
+	defer clean.Stop()
 	fmt.Fprintf(os.Stderr, "sync active; durable state: %s\n", path)
 	for {
 		err = s.step(ctx)
@@ -460,12 +532,14 @@ func runSync(ctx context.Context, c *Client, cb Clipboard, path string, interval
 			fmt.Fprintf(os.Stderr, "sync waiting: %v\n", err)
 		}
 		delay := interval
-		if err != nil && delay < 2*time.Second {
+		if (err != nil || s.problem != "") && delay < 2*time.Second {
 			delay = 2 * time.Second
 		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-clean.C:
+			cleanState()
 		case <-time.After(delay):
 		}
 	}

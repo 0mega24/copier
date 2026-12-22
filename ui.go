@@ -73,7 +73,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 				var packet Packet
 				packet, err = announceFiles(ctx, paths)
 				if err == nil {
-					_, err = c.copyPacket(ctx, packet, nil)
+					_, err = c.copyPacket(ctx, packet, nil, "")
 				}
 			}
 		case "e":
@@ -84,15 +84,11 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 			var clip Clip
 			clip, err = c.get(ctx, 0)
 			if err == nil {
+				var offer Offer
 				var paths []string
-				if clip.MIME == offerMIME {
-					var offer Offer
-					offer, err = packetOffer(clip.packet())
-					if err == nil {
-						paths, err = c.extractOffer(ctx, offer, scanner.Text())
-					}
-				} else {
-					paths, err = extractFiles(ctx, clip.packet(), scanner.Text())
+				offer, err = packetOffer(clip.packet())
+				if err == nil {
+					paths, err = c.extractOffer(ctx, offer, scanner.Text())
 				}
 				if err == nil {
 					for _, name := range paths {
@@ -108,7 +104,11 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 					fmt.Fprintln(out, "Empty clipboard")
 				} else {
 					p := clip.packet()
-					display := previewPacket(p)
+					info := describe(clip)
+					display := preview(p.Data)
+					if len(info.Files) > 0 {
+						display = "Files: " + strings.Join(info.Files, ", ")
+					}
 					if p.MIME == offerMIME {
 						offer, e := packetOffer(p)
 						if e != nil {
@@ -127,7 +127,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 						}
 					}
 					if err == nil {
-						fmt.Fprintf(out, "Revision %d • %s\n%s\n", clip.Revision, clip.MIME, display)
+						fmt.Fprintf(out, "Revision %d • %s\n%s\n", clip.Revision, info.Type, display)
 					}
 				}
 			}
@@ -135,10 +135,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 			var clips []Clip
 			clips, err = c.history(ctx)
 			if err == nil {
-				for i := len(clips) - 1; i >= 0; i-- {
-					clip := clips[i]
-					fmt.Fprintf(out, "%d • %q • %d bytes • %s\n", clip.Revision, clip.Origin, len(clip.Data), previewPacket(clip.packet()))
-				}
+				err = printHistory(out, clips)
 			}
 		case "d", "l":
 			cb, e := nativeClipboard(backend, selection)
@@ -152,7 +149,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 					var packet Packet
 					packet, err = cb.ReadPacket(ctx)
 					if err == nil {
-						_, err = c.copyPacket(ctx, packet, nil)
+						_, err = c.copyPacket(ctx, packet, nil, "")
 					}
 				} else {
 					var clip Clip
@@ -180,7 +177,7 @@ func interactive(ctx context.Context, c *Client, backend, selection, fileDir str
 				var clip Clip
 				clip, err = c.get(ctx, rev)
 				if err == nil {
-					_, err = c.copyPacket(ctx, clip.packet(), nil)
+					_, err = c.copyPacket(ctx, clip.packet(), nil, clip.Note)
 				}
 			}
 		default:
@@ -201,41 +198,4 @@ func preview(b []byte) string {
 		return strconv.Quote(string(b[:160])) + "…"
 	}
 	return strconv.Quote(string(b))
-}
-
-func previewPacket(p Packet) string {
-	if p.MIME == offerMIME {
-		offer, err := packetOffer(p)
-		if err != nil {
-			return "Invalid offer"
-		}
-		if offer.Kind == "files" {
-			var names []string
-			for i, name := range offer.Roots {
-				if i == 10 {
-					names = append(names, "…")
-					break
-				}
-				names = append(names, strconv.Quote(name))
-			}
-			return "Files: " + strings.Join(names, ", ")
-		}
-		return "Clipboard offer: " + offer.MIME
-	}
-	if isFileBundle(p) {
-		a, err := inspectFileArchive(p.Data)
-		if err != nil {
-			return "Invalid file bundle"
-		}
-		var names []string
-		for i, name := range a.roots {
-			if i == 10 {
-				names = append(names, "…")
-				break
-			}
-			names = append(names, strconv.Quote(name))
-		}
-		return "Files: " + strings.Join(names, ", ")
-	}
-	return preview(p.Data)
 }

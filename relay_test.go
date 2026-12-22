@@ -12,19 +12,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+const testToken = "0123456789abcdef0123456789abcdef"
 
 func fixture(t *testing.T) (*Relay, *Client) {
 	t.Helper()
 	t.Setenv("COPIER_NO_AUTOSTART", "1")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	r, err := newRelay(filepath.Join(t.TempDir(), "db.json"), "0123456789abcdef0123456789abcdef")
+	r, err := newRelay(filepath.Join(t.TempDir(), "db.json"), testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(r)
 	t.Cleanup(server.Close)
-	c, err := newClient(Config{server.URL, r.token, "default"}, false)
+	c, err := newClient(Config{server.URL, testToken, "default"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +92,7 @@ func TestIdempotencyPersistenceAndBinaryBundle(t *testing.T) {
 	if err != nil || again.Revision != first.Revision || !equalPackets(again.packet(), req.packet()) {
 		t.Fatalf("retry: %#v %v", again, err)
 	}
-	reloaded, err := newRelay(r.path, r.token)
+	reloaded, err := newRelay(r.path, testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +123,7 @@ func TestLostResponseRetriesSameOperation(t *testing.T) {
 		r.ServeHTTP(w, req)
 	}))
 	defer server.Close()
-	c, err := newClient(Config{server.URL, r.token, "default"}, false)
+	c, err := newClient(Config{server.URL, testToken, "default"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +157,7 @@ func TestAuthValidationAndEpoch(t *testing.T) {
 	if !errors.As(err, &api) || api.Status != 400 {
 		t.Fatalf("bundle validation: %v", err)
 	}
-	if _, err = newClient(Config{"http://192.0.2.1", r.token, "default"}, false); err == nil {
+	if _, err = newClient(Config{"http://192.0.2.1", testToken, "default"}, false); err == nil {
 		t.Fatal("remote HTTP allowed")
 	}
 }
@@ -165,7 +168,7 @@ func TestPersistenceFailureDoesNotPublish(t *testing.T) {
 	b, _ := json.Marshal(req)
 	rr := httptest.NewRecorder()
 	request := httptest.NewRequest("PUT", "/v1/boards/default", bytes.NewReader(b))
-	request.Header.Set("Authorization", "Bearer "+r.token)
+	request.Header.Set("Authorization", "Bearer "+testToken)
 	r.ServeHTTP(rr, request)
 	if rr.Code != 500 || latest(r.db.Boards["default"]).Revision != 0 {
 		t.Fatalf("published failed write: %d", rr.Code)
@@ -210,5 +213,63 @@ func TestFileLockAndPermissions(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("permissions", err)
+	}
+}
+
+func TestTokenOpensOnlyItsBoards(t *testing.T) {
+	const agent = "agent-token-0123456789"
+	r, err := newRelay(filepath.Join(t.TempDir(), "db.json"), "# desktops\n"+testToken+"\n\n"+agent+" agents,ci\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		token, path string
+		want        int
+	}{
+		{testToken, "/v1/boards/default", 200},
+		{testToken, "/v1/boards/agents", 200},
+		{agent, "/v1/boards/agents", 200},
+		{agent, "/v1/boards/ci/history", 200},
+		{agent, "/v1/boards/default", 403},
+		{agent, "/v1/boards/default/history", 403},
+		{agent, "/v1/boards/default/jobs?device=" + newID(), 403},
+		{agent, "/v1/boards/default/chunks/" + newID() + "/0/0?device=" + newID(), 403},
+		{agent + " agents,ci", "/v1/boards/agents", 401},
+		{"", "/v1/boards/agents", 401},
+	} {
+		rr := httptest.NewRecorder()
+		request := httptest.NewRequest("GET", test.path, nil)
+		request.Header.Set("Authorization", "Bearer "+test.token)
+		r.ServeHTTP(rr, request)
+		if rr.Code != test.want {
+			t.Errorf("GET %s with %q = %d, want %d", test.path, test.token, rr.Code, test.want)
+		}
+	}
+	for _, bad := range []string{"", "# only a comment", "short", testToken + " bad/board", testToken + " a b", testToken + " a,"} {
+		if _, err := parseGrants(bad); err == nil {
+			t.Errorf("parseGrants(%q) accepted a bad file", bad)
+		}
+	}
+}
+
+func TestNextWaitsForANewerCopy(t *testing.T) {
+	_, c := fixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	got := make(chan Clip, 1)
+	go func() {
+		clip, err := c.next(ctx, 1)
+		if err != nil {
+			t.Error(err)
+		}
+		got <- clip
+	}()
+	for _, text := range []string{"first", "second"} {
+		if _, err := c.put(ctx, writeFor(c, t, text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if clip := <-got; string(clip.Data) != "second" {
+		t.Fatalf("next(1) = %q, want the second copy", clip.Data)
 	}
 }

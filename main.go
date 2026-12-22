@@ -11,20 +11,21 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 )
 
-const help = `copier — a revisioned clipboard for desktops and SSH sessions
+const help = `copier: one clipboard for your desktops, servers and agents
 
 Commands:
   serve        Run the durable relay (default 127.0.0.1:2587)
   join URL     Save client configuration (--token-file PATH)
   token        Generate a random relay token
   copy         Copy stdin, --file PATH bytes, --files PATH... or desktop clipboard
+               (--note TEXT says what it is)
   paste        Paste to stdout, --local desktop, or --files NEW_DIRECTORY
-  history      Show retained revision metadata (--json for payloads)
+               (--wait for the next copy, --after REV for one newer than REV)
+  history      List recent copies: type, size, names, note (--json for scripts)
   retry        Replay a retained copy (--file PATH; --force to promote)
   sync         Share clipboard offers; bytes transfer on remote demand
   agent        Serve this device's offers on remote demand
@@ -117,6 +118,9 @@ func run(ctx context.Context, args []string) error {
 	var revision *uint64
 	var base *string
 	var mime *string
+	var note *string
+	var wait *bool
+	var after *int64
 	var interval *time.Duration
 	var resolve *string
 	var formatIndex *int
@@ -128,6 +132,7 @@ func run(ctx context.Context, args []string) error {
 		files = f.Bool("files", false, "copy named files/folders as portable file objects (paths follow flags)")
 		from = f.Bool("from-clipboard", false, "read all desktop clipboard formats")
 		local = f.Bool("local", false, "also write successful copy to desktop")
+		note = f.String("note", "", "one line that says what this copy is")
 		base = f.String("base", "", "expected revision (default: read current before write)")
 		mime = f.String("type", "", "content MIME type (default: detect from bytes)")
 	case "paste":
@@ -135,9 +140,11 @@ func run(ctx context.Context, args []string) error {
 		outputDir = f.String("files", "", "extract copied files into a new directory (refuses existing destination)")
 		revision = f.Uint64("revision", 0, "paste specific retained revision (0 means latest)")
 		mime = f.String("type", "", "choose representation for stdout")
+		wait = f.Bool("wait", false, "wait for the next copy")
+		after = f.Int64("after", -1, "wait until there is a copy newer than this revision")
 		types = f.Bool("list-types", false, "list available representations")
 	case "history":
-		jsonOut = f.Bool("json", false, "include payloads in JSON")
+		jsonOut = f.Bool("json", false, "one JSON array, oldest first")
 	case "retry":
 		file = f.String("file", "", "retained operation JSON path")
 		force = f.Bool("force", false, "explicitly promote retained copy against current revision")
@@ -156,12 +163,11 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unexpected arguments: %v", f.Args())
 	}
 	if *tokenFile != "" {
-		b, err := os.ReadFile(*tokenFile)
-		if err != nil {
+		if config.Token, err = readToken(*tokenFile); err != nil {
 			return err
 		}
-		config.Token = strings.TrimSpace(string(b))
 	}
+	cleanState()
 	c, err := newClient(config, *allow)
 	if err != nil && command == "copy" && *localOnly {
 		c = &Client{}
@@ -272,7 +278,7 @@ func run(ctx context.Context, args []string) error {
 				return err
 			}
 		}
-		out, err := c.copyPacket(ctx, packet, expected)
+		out, err := c.copyPacket(ctx, packet, expected, *note)
 		if err != nil {
 			return err
 		}
@@ -281,7 +287,15 @@ func run(ctx context.Context, args []string) error {
 		if *outputDir != "" && (*local || *types || *mime != "") {
 			return fmt.Errorf("--files cannot be combined with --local, --list-types or --type")
 		}
+		if *revision > 0 && (*wait || *after >= 0) {
+			return fmt.Errorf("--revision cannot be combined with --wait or --after")
+		}
 		out, err := c.get(ctx, *revision)
+		if err == nil && *after >= 0 {
+			out, err = c.next(ctx, uint64(*after))
+		} else if err == nil && *wait {
+			out, err = c.next(ctx, out.Revision)
+		}
 		if err != nil {
 			return err
 		}
@@ -289,16 +303,11 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("clipboard is empty")
 		}
 		if *outputDir != "" {
-			var paths []string
-			if out.MIME == offerMIME {
-				var offer Offer
-				offer, err = packetOffer(out.packet())
-				if err == nil {
-					paths, err = c.extractOffer(ctx, offer, *outputDir)
-				}
-			} else {
-				paths, err = extractFiles(ctx, out.packet(), *outputDir)
+			offer, err := packetOffer(out.packet())
+			if err != nil {
+				return fmt.Errorf("the clipboard has no files: %w", err)
 			}
+			paths, err := c.extractOffer(ctx, offer, *outputDir)
 			if err != nil {
 				return err
 			}
@@ -358,12 +367,9 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		if *jsonOut {
-			return writeJSON(os.Stdout, clips)
+			return writeJSON(os.Stdout, describeAll(clips))
 		}
-		for i := len(clips) - 1; i >= 0; i-- {
-			c := clips[i]
-			fmt.Printf("%d\t%s\t%q\t%s\t%d bytes\n", c.Revision, c.Created.Format(time.RFC3339), c.Origin, c.MIME, len(c.Data))
-		}
+		return printHistory(os.Stdout, clips)
 	case "retry":
 		if *file == "" {
 			return fmt.Errorf("retry requires --file")
@@ -399,7 +405,7 @@ func serve(ctx context.Context, args []string) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := f.String("listen", "127.0.0.1:2587", "listen address")
 	path := f.String("data", filepath.Join(stateDir(), "relay.json"), "durable database snapshot")
-	tokenFile := f.String("token-file", "", "token file (or COPIER_TOKEN)")
+	tokenFile := f.String("token-file", "", "file with one TOKEN [BOARD,BOARD...] per line; no boards means all (or COPIER_TOKEN)")
 	cert := f.String("tls-cert", "", "TLS certificate PEM")
 	key := f.String("tls-key", "", "TLS private key PEM")
 	allow := f.Bool("allow-http", false, "allow non-loopback HTTP on a trusted VPN")
@@ -412,16 +418,13 @@ func serve(ctx context.Context, args []string) error {
 	if f.NArg() != 0 {
 		return fmt.Errorf("serve takes no positional arguments")
 	}
-	token := os.Getenv("COPIER_TOKEN")
+	tokens := os.Getenv("COPIER_TOKEN")
 	if *tokenFile != "" {
 		b, err := os.ReadFile(*tokenFile)
 		if err != nil {
 			return err
 		}
-		token = strings.TrimSpace(string(b))
-	}
-	if len(token) < 16 {
-		return fmt.Errorf("set COPIER_TOKEN or --token-file to a token of at least 16 characters (copier token)")
+		tokens = string(b)
 	}
 	if (*cert == "") != (*key == "") {
 		return fmt.Errorf("provide both --tls-cert and --tls-key")
@@ -443,7 +446,7 @@ func serve(ctx context.Context, args []string) error {
 		return err
 	}
 	defer lock.Close()
-	relay, err := newRelay(absolute, token)
+	relay, err := newRelay(absolute, tokens)
 	if err != nil {
 		return err
 	}
@@ -499,11 +502,10 @@ func join(args []string) error {
 	}
 	token := os.Getenv("COPIER_TOKEN")
 	if *file != "" {
-		b, err := os.ReadFile(*file)
-		if err != nil {
+		var err error
+		if token, err = readToken(*file); err != nil {
 			return err
 		}
-		token = strings.TrimSpace(string(b))
 	}
 	c, err := newClient(Config{url, token, *board}, *allow)
 	if err != nil {
