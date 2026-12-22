@@ -3,294 +3,219 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
 type Config struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
-	Board string `json:"board"`
+	URL       string `json:"url"`
+	Token     string `json:"token"`
+	Board     string `json:"board"`
+	AllowHTTP bool   `json:"allow_http,omitempty"`
 }
+
+// Client talks to one board of a relay. Without a URL it can still read this machine's own copies.
 type Client struct {
-	config     Config
-	http       *http.Client
-	allowHTTP  bool
-	cacheMu    sync.Mutex
-	chunkCache map[string][]byte
-	chunkOrder []string
-	prefetched map[string]bool
-}
-type Conflict struct{ Current Clip }
-
-func (c *Conflict) Error() string {
-	return fmt.Sprintf("clipboard changed to revision %d; copy was not applied", c.Current.Revision)
+	Config
+	http http.Client
 }
 
-type APIError struct {
-	Status  int
-	Message string
-}
+func configPath() string { return filepath.Join(configDir(), "config.json") }
 
-func (e *APIError) Error() string { return fmt.Sprintf("relay HTTP %d: %s", e.Status, e.Message) }
-
-func newID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(b[:])
-}
-func equalBytes(a, b []byte) bool { return bytes.Equal(a, b) }
-func digest(b []byte) string      { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
-
-func configDir() string {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		base = "."
-	}
-	return filepath.Join(base, "copier")
-}
-func stateDir() string {
-	if s := os.Getenv("XDG_STATE_HOME"); s != "" {
-		return filepath.Join(s, "copier")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "."
-	}
-	return filepath.Join(home, ".local", "state", "copier")
-}
 func readConfig() (Config, error) {
 	c := Config{Board: "default"}
-	if err := loadJSON(filepath.Join(configDir(), "config.json"), &c); err != nil && !isNotExist(err) {
-		return c, err
+	if err := loadJSON(configPath(), &c); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return c, fmt.Errorf("%s: %w", configPath(), err)
 	}
-	for k, p := range map[string]*string{"COPIER_URL": &c.URL, "COPIER_TOKEN": &c.Token, "COPIER_BOARD": &c.Board} {
-		if v, ok := os.LookupEnv(k); ok {
-			*p = v
+	for name, value := range map[string]*string{"COPIER_URL": &c.URL, "COPIER_TOKEN": &c.Token, "COPIER_BOARD": &c.Board} {
+		if v, ok := os.LookupEnv(name); ok {
+			*value = v
 		}
 	}
 	return c, nil
 }
-func newClient(c Config, allowHTTP bool) (*Client, error) {
-	u, err := url.Parse(c.URL)
-	if err != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return nil, fmt.Errorf("set a valid http(s) relay URL using join or COPIER_URL")
+
+// readToken returns the first token, so the relay's own token file also works for a client.
+func readToken(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
 	}
-	ip := net.ParseIP(u.Hostname())
-	loopback := u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
-	if u.Scheme == "http" && !loopback && !allowHTTP {
-		return nil, fmt.Errorf("remote HTTP requires --allow-http for a trusted VPN; use HTTPS or an SSH tunnel")
+	for line := range strings.Lines(string(b)) {
+		if fields := strings.Fields(line); len(fields) > 0 && !strings.HasPrefix(fields[0], "#") {
+			return fields[0], nil
+		}
 	}
-	if len(c.Token) < 16 {
-		return nil, fmt.Errorf("token must have at least 16 characters; use COPIER_TOKEN or join --token-file")
-	}
-	if !namePattern.MatchString(c.Board) {
-		return nil, fmt.Errorf("board must contain 1–64 letters, digits, underscores or hyphens")
-	}
-	c.URL = strings.TrimRight(c.URL, "/")
-	return &Client{config: c, allowHTTP: allowHTTP, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return "", fmt.Errorf("no token in %s", path)
 }
 
-func (c *Client) request(ctx context.Context, method, suffix string, body any, out any) error {
-	var b []byte
-	var err error
-	if body != nil {
-		b, err = json.Marshal(body)
-		if err != nil {
-			return err
-		}
+func isLoopback(host string) bool { return host == "localhost" || net.ParseIP(host).IsLoopback() }
+
+func newClient(c Config) (*Client, error) {
+	u, err := url.Parse(c.URL)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("no valid relay URL; use copier join or COPIER_URL")
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	if u.Scheme == "http" && !isLoopback(u.Hostname()) && !c.AllowHTTP {
+		return nil, fmt.Errorf("plain HTTP sends the clipboard and the token in the clear; use HTTPS or an SSH tunnel, or --allow-http on a trusted VPN")
+	}
+	if len(c.Token) < minToken {
+		return nil, fmt.Errorf("a token has at least %d characters; use copier join --token-file or COPIER_TOKEN", minToken)
+	}
+	if !namePattern.MatchString(c.Board) {
+		return nil, fmt.Errorf("a board name has 1 to 64 letters, digits, _ or -")
+	}
+	c.URL = strings.TrimRight(c.URL, "/")
+	// A redirect could send the token to another host.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{Config: c, http: http.Client{CheckRedirect: noRedirect}}, nil
+}
+
+// namespace keeps cached copies of different relays and boards apart.
+func (c *Client) namespace() string { return digest([]byte(c.URL + "\n" + c.Board))[:20] }
+
+// call sends one request and tries again when the network or the relay fails. Every request is safe
+// to repeat: the relay knows a copy by its ID and a chunk by its place.
+func (c *Client) call(ctx context.Context, timeout time.Duration, method, suffix string, body []byte) (data []byte, err error) {
+	if c.URL == "" {
+		return nil, fmt.Errorf("no relay is configured; use copier join")
+	}
+	for attempt := range 3 {
 		if attempt > 0 {
-			// Crypto-random jitter prevents all reconnecting machines retrying together.
-			var j [1]byte
-			_, _ = rand.Read(j[:])
-			wait := time.Duration(200*(1<<attempt)+int(j[0])) * time.Millisecond
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		req, e := http.NewRequestWithContext(ctx, method, c.config.URL+"/v1/boards/"+c.config.Board+suffix, bytes.NewReader(b))
-		if e != nil {
-			return e
+		data, err = c.callOnce(ctx, timeout, method, suffix, body)
+		var api *APIError
+		if err == nil || (errors.As(err, &api) && api.Status < 500 && api.Status != 429) {
+			break
 		}
-		req.Header.Set("Authorization", "Bearer "+c.config.Token)
-		if body != nil {
-			req.Header.Set("Content-Type", "application/json")
+	}
+	return data, err
+}
+
+func (c *Client) callOnce(ctx context.Context, timeout time.Duration, method, suffix string, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, c.URL+"/v1/boards/"+c.Board+suffix, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set(hashHeader, digest(body))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if hash := resp.Header.Get(hashHeader); hash != "" && hash != digest(data) {
+		return nil, fmt.Errorf("the relay's answer was damaged on its way")
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		api := &APIError{Status: resp.StatusCode}
+		if json.Unmarshal(data, api) != nil || api.Message == "" {
+			api.Message = "is this a copier relay?"
 		}
-		resp, e := c.http.Do(req)
-		if e != nil {
-			err = e
-			continue
-		}
-		data, e := io.ReadAll(io.LimitReader(resp.Body, 180<<20))
-		resp.Body.Close()
-		if e != nil {
-			err = e
-			continue
-		}
-		if resp.StatusCode == 409 {
-			var current Clip
-			if e = json.Unmarshal(data, &current); e != nil {
-				return e
-			}
-			return &Conflict{current}
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if out == nil {
-				return nil
-			}
-			return json.Unmarshal(data, out)
-		}
-		var msg struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(data, &msg)
-		err = &APIError{resp.StatusCode, msg.Error}
-		if resp.StatusCode != 429 && resp.StatusCode < 500 {
+		return nil, api
+	}
+	return data, nil
+}
+
+func (c *Client) json(ctx context.Context, method, suffix string, in, out any) error {
+	var body []byte
+	if in != nil {
+		var err error
+		if body, err = json.Marshal(in); err != nil {
 			return err
 		}
 	}
-	return err
-}
-func (c *Client) get(ctx context.Context, rev uint64) (Clip, error) {
-	var out Clip
-	suffix := ""
-	if rev > 0 {
-		suffix = fmt.Sprintf("/%d", rev)
+	data, err := c.call(ctx, 2*longPoll, method, suffix, body)
+	if err != nil {
+		return err
 	}
-	err := c.request(ctx, "GET", suffix, nil, &out)
-	return out, err
+	return json.Unmarshal(data, out)
 }
-func (c *Client) put(ctx context.Context, w Write) (Clip, error) {
-	var out Clip
-	err := c.request(ctx, "PUT", "", w, &out)
-	return out, err
+
+func (c *Client) latest(ctx context.Context) (clip Clip, err error) {
+	if err = c.json(ctx, "GET", "", nil, &clip); err != nil {
+		return clip, err
+	}
+	return clip, clip.check()
 }
-func (c *Client) history(ctx context.Context) ([]Clip, error) {
-	var out []Clip
-	err := c.request(ctx, "GET", "/history", nil, &out)
-	return out, err
+
+// next waits for a copy that is newer than the given one.
+func (c *Client) next(ctx context.Context, after Clip) (clip Clip, err error) {
+	for {
+		suffix := fmt.Sprintf("?after=%d&epoch=%s", after.Revision, after.Epoch)
+		if err = c.json(ctx, "GET", suffix, nil, &clip); err != nil {
+			return clip, err
+		}
+		if clip.Revision > after.Revision || (after.Epoch != "" && clip.Epoch != after.Epoch) {
+			return clip, clip.check()
+		}
+	}
 }
+
+func (c *Client) history(ctx context.Context) (clips []Clip, err error) {
+	if err = c.json(ctx, "GET", "/history", nil, &clips); err != nil {
+		return nil, err
+	}
+	for _, clip := range clips {
+		if err = clip.check(); err != nil {
+			return nil, err
+		}
+	}
+	return clips, nil
+}
+
 func origin() string {
 	if v := os.Getenv("COPIER_DEVICE"); v != "" {
 		return v
 	}
-	h, _ := os.Hostname()
-	return h
+	host, _ := os.Hostname()
+	return host
 }
 
-type Pending struct {
-	URL   string `json:"url"`
-	Board string `json:"board"`
-	Write Write  `json:"write"`
-}
-
-// A CLI copy is persisted before its first network attempt. Failure or an
-// ambiguous response leaves exactly the same operation available for replay.
-func (c *Client) copy(ctx context.Context, data []byte, mime string, base *uint64) (Clip, error) {
-	return c.copyPacket(ctx, Packet{MIME: mime, Data: data}, base)
-}
-func (c *Client) copyPacket(ctx context.Context, packet Packet, base *uint64) (Clip, error) {
-	prepared, err := announcePacket(ctx, packet)
-	if err != nil {
-		return Clip{}, err
+// publish makes the offer the newest copy of the board. Small copies go to the relay now, so a
+// reader does not need this machine. The background agent sends the others when somebody reads them.
+func (c *Client) publish(ctx context.Context, offer Offer, note string) (clip Clip, err error) {
+	if err = checkNote(note); err != nil {
+		return clip, err
 	}
-	packet = prepared
-	if packet.MIME == localOnlyMIME {
-		return Clip{}, fmt.Errorf("clipboard is local-only; explicitly copy its contents to share")
+	clip = Clip{ID: newID(), Origin: origin(), Note: note, Offer: offer}
+	if err = c.json(ctx, "PUT", "", clip, &clip); err != nil {
+		return clip, err
 	}
-	if !packet.valid() {
-		return Clip{}, fmt.Errorf("invalid clipboard bundle (32 MiB maximum)")
+	device, err := deviceID()
+	if err != nil || device != offer.Device {
+		return clip, err
 	}
-	cur, err := c.get(ctx, 0)
-	if err != nil {
-		return Clip{}, err
-	}
-	if packet.MIME == offerMIME {
-		offer, _ := packetOffer(packet)
-		device, err := deviceID()
-		if err != nil {
-			return Clip{}, err
+	if offer.size() <= maxClip && len(offer.Entries) <= maxEager {
+		if err = c.upload(ctx, offer); err == nil {
+			return clip, nil
 		}
-		if device == offer.Device {
-			if err = c.ensureAgent(); err != nil {
-				return Clip{}, fmt.Errorf("could not start source agent: %w", err)
-			}
-		}
+		fmt.Fprintln(os.Stderr, "copier: the relay does not have the bytes yet:", err)
 	}
-	rev := cur.Revision
-	if base != nil {
-		rev = *base
-	}
-	p := Pending{c.config.URL, c.config.Board, Write{Epoch: cur.Epoch, ID: newID(), Base: rev, Origin: origin(), MIME: packet.MIME, Data: packet.Data, Formats: packet.Formats}}
-	path := filepath.Join(stateDir(), "pending", p.Write.ID+".json")
-	if err := saveJSON(path, p); err != nil {
-		return Clip{}, err
-	}
-	out, err := c.put(ctx, p.Write)
-	if err != nil {
-		return Clip{}, fmt.Errorf("%w; retained at %s (replay with copier retry --file PATH)", err, path)
-	}
-	if err = os.Remove(path); err != nil {
-		return out, fmt.Errorf("copied revision %d, but could not remove pending receipt %s: %w", out.Revision, path, err)
-	}
-	return out, nil
-}
-
-func retryPending(ctx context.Context, c *Client, path string, force bool) error {
-	lock, err := lockFile(path + ".lock")
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	var p Pending
-	if err = loadJSON(path, &p); err != nil {
-		return err
-	}
-	if p.URL != c.config.URL || p.Board != c.config.Board {
-		return errors.New("pending copy belongs to another relay/board")
-	}
-	if p.Write.MIME == offerMIME {
-		if err = c.ensureAgent(); err != nil {
-			return err
-		}
-	}
-	if force {
-		cur, err := c.get(ctx, 0)
-		if err != nil {
-			return err
-		}
-		// A force retry intentionally promotes the retained data to head with a
-		// new operation ID; it can create a new revision even if the old ID committed.
-		p.Write.ID = newID()
-		p.Write.Base = cur.Revision
-		p.Write.Epoch = cur.Epoch
-		if err = saveJSON(path, p); err != nil {
-			return err
-		}
-	}
-	out, err := c.put(ctx, p.Write)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "copied revision %d\n", out.Revision)
-	return os.Remove(path)
+	fmt.Fprintln(os.Stderr, "copier: keep this machine on until the copy is pasted")
+	return clip, c.background("agent", c.Config)
 }

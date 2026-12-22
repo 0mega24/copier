@@ -2,3 +2,5 @@
 /dist/
 *.test
 __pycache__/
+/result
+/result-*

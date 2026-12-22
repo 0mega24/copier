@@ -1,0 +1,62 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - errorlint
+    - gosec
+    - modernize
+    - ineffassign
+    - unused
+    - nolintlint
+    - misspell
+    - unconvert
+  settings:
+    errcheck:
+      # A failed close after a read, or a failed print to the terminal, has no useful answer.
+      # Writers check Close themselves, see saveBytes.
+      exclude-functions:
+        - (*os.File).Close
+        - (*os.Root).Close
+        - (io.ReadCloser).Close
+        - (net.Conn).Close
+        # Deferred cleanup of temporary files.
+        - os.Remove
+        - os.RemoveAll
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    gosec:
+      excludes:
+        - G104 # errcheck does this.
+        - G115 # Offer sizes are checked against maxOfferBytes, and IDs come from the kernel.
+        - G204 # background.go starts copier itself.
+        - G702 # The same.
+        - G304 # Opening the paths a user names is what copier does. Remote names go
+        - G703 # through validFileName and os.Root.
+        - G704 # The relay URL is the user's own configuration.
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Tests run the binary and read temporary files with variable names on purpose.
+      - path: _test\.go
+        linters: [gosec]
+
+formatters:
+  enable:
+    - gofumpt
+    - gci
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - localmodule
