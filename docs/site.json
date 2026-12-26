@@ -1,0 +1,31 @@
+{
+  "title": "copier",
+  "description": "One clipboard for your desktops, servers and agents.",
+  "headline": "Copy here, paste there",
+  "intro": "Copy on the laptop, paste on the workstation. An agent copies a screenshot on one machine, and another agent reads it on the next one.",
+  "demo": "A screenshot copied on one desktop is pasted on another one",
+  "chapters": [
+    {
+      "title": "Start here",
+      "pages": [
+        { "page": "install", "about": "Nix, Go or from source" },
+        { "page": "quick-start", "about": "A relay and two desktops" }
+      ]
+    },
+    {
+      "title": "Use it",
+      "pages": [
+        { "page": "agents", "about": "A board of their own" },
+        { "page": "files", "about": "What travels, and how large" }
+      ]
+    },
+    {
+      "title": "Reference",
+      "pages": [
+        { "page": "commands", "about": "Options and limits" },
+        { "page": "security", "about": "Who can read what" },
+        { "page": "how-it-works", "about": "Relay, boards and offers" }
+      ]
+    }
+  ]
+}
