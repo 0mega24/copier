@@ -13,6 +13,7 @@ type fakeDesktop struct {
 	offer  Offer
 	err    error
 	writes int
+	locked bool // It refuses writes.
 	// prepare runs while sync fetches a remote copy.
 	prepare func(Offer) error
 }
@@ -26,6 +27,9 @@ func (f *fakeDesktop) Prepare(offer Offer) error {
 }
 
 func (f *fakeDesktop) Write(_ context.Context, offer Offer) error {
+	if f.locked {
+		return errRefused
+	}
 	f.offer, f.err = offer, nil
 	f.writes++
 	return nil
@@ -174,6 +178,29 @@ func TestSyncGoesOnAfterACopyTheDesktopCannotTake(t *testing.T) {
 	stop()
 	if err := <-done; err != nil || desktop.offer.ID != good.ID {
 		t.Fatalf("run() = %v, desktop has %s", err, desktop.offer.ID)
+	}
+}
+
+func TestSyncWithALockedDesktop(t *testing.T) {
+	c, desktop, s, step := syncFixture(t)
+	desktop.offer = textOffer(t, "from before the lock")
+	step()
+	desktop.locked = true
+	for _, text := range []string{"first", "second", "third"} {
+		remote := c.mustPublish(t, textOffer(t, text))
+		for range 2 {
+			if err := s.step(t.Context(), remote); !errors.Is(err, errRefused) {
+				t.Fatalf("step() = %v, want %v", err, errRefused)
+			}
+		}
+		if got := c.mustRead(t); got != text {
+			t.Fatalf("relay has %q, want %q", got, text)
+		}
+	}
+	desktop.locked = false
+	step()
+	if want := textOffer(t, "third"); desktop.offer.ID != want.ID || desktop.writes != 1 || c.mustRead(t) != "third" {
+		t.Fatalf("after the unlock: desktop has %s after %d writes, relay has %q", desktop.offer.ID, desktop.writes, c.mustRead(t))
 	}
 }
 
