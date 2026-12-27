@@ -15,6 +15,8 @@ import (
 
 var errNoDataControl = errors.New("this Wayland desktop does not let programs without a window use the clipboard (ext-data-control)")
 
+var errRefused = errors.New("the desktop does not take a copy now; is it locked?")
+
 // waylandDisplay uses ext-data-control: the protocol for clipboard programs without a window.
 // Its fields change only while Roundtrip or Dispatch runs.
 type waylandDisplay struct {
@@ -214,6 +216,11 @@ func (w *waylandDisplay) own(ctx context.Context, names []string, data func(stri
 			return err
 		}
 	}
+	// This gets the copy that is there already. The next one is ours.
+	if err = w.roundtrip(ctx); err != nil {
+		return err
+	}
+	before := w.serial
 	if w.primary {
 		err = w.device.SetPrimarySelection(source)
 	} else {
@@ -221,6 +228,10 @@ func (w *waylandDisplay) own(ctx context.Context, names []string, data func(stri
 	}
 	if err = errors.Join(err, w.roundtrip(ctx)); err != nil {
 		return err
+	}
+	// Some desktops ignore a copy while they are locked, and do not say so.
+	if w.serial == before {
+		return errRefused
 	}
 	ready()
 	return w.dispatch(ctx, func() bool { return false })
