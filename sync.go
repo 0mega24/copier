@@ -12,6 +12,11 @@ import (
 
 const retryPause = 3 * time.Second
 
+// writeError means that the desktop did not take a copy. A locked one can refuse for hours.
+type writeError struct{ error }
+
+func (e writeError) Unwrap() error { return e.error }
+
 // Clipboard is the desktop side of sync. Tests use a fake one.
 type Clipboard interface {
 	Read(ctx context.Context) (Offer, error)
@@ -27,6 +32,7 @@ type Syncer struct {
 	path      string
 	state     SyncState
 	problem   string
+	pause     time.Duration // The first pause after a failed step.
 }
 
 // SyncState is what the desktop and the relay had in common last.
@@ -37,7 +43,7 @@ type SyncState struct {
 }
 
 func newSyncer(c *Client, clipboard Clipboard, selection string) (*Syncer, error) {
-	s := &Syncer{client: c, clipboard: clipboard}
+	s := &Syncer{client: c, clipboard: clipboard, pause: retryPause}
 	s.path = filepath.Join(stateDir(), "sync-"+c.namespace()+"-"+selection+".json")
 	if err := loadJSON(s.path, &s.state); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -94,7 +100,7 @@ func (s *Syncer) step(ctx context.Context, remote Clip) error {
 		return problem
 	case arrived && (!shared || local.ID != remote.Offer.ID):
 		if err := s.clipboard.Write(ctx, remote.Offer); err != nil {
-			return err
+			return writeError{err}
 		}
 	}
 	if remote.Revision > s.state.Revision {
@@ -123,20 +129,32 @@ func (s *Syncer) run(ctx context.Context, changed <-chan struct{}) error {
 	clean := time.NewTicker(cleanInterval)
 	defer clean.Stop()
 	fmt.Fprintf(os.Stderr, "copier: sync is on, board %s\n", s.client.Board)
+	pause, logged := s.pause, ""
 	for ctx.Err() == nil {
 		// A problem with this copy must not keep the next one away, so do not only wait.
 		var again <-chan time.Time
 		if err = s.step(ctx, remote); tokenRefused(err) {
 			return err
 		} else if err != nil && ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "copier: sync tries again soon:", err)
-			again = time.After(retryPause)
+			if err.Error() != logged {
+				logged = err.Error()
+				fmt.Fprintln(os.Stderr, "copier: sync tries again soon:", err)
+			}
+			if _, refused := errors.AsType[writeError](err); !refused {
+				pause = s.pause
+			}
+			again = time.After(pause)
+			pause = min(2*pause, 10*s.pause)
+		} else {
+			pause, logged = s.pause, ""
 		}
 		select {
 		case <-ctx.Done():
 		case <-again:
 		case <-changed:
+			pause = s.pause
 		case remote = <-arrivals:
+			pause = s.pause
 		case err = <-problems:
 			return err
 		case <-clean.C:
