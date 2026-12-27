@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeDesktop is a clipboard without a desktop.
@@ -201,6 +203,36 @@ func TestSyncWithALockedDesktop(t *testing.T) {
 	step()
 	if want := textOffer(t, "third"); desktop.offer.ID != want.ID || desktop.writes != 1 || c.mustRead(t) != "third" {
 		t.Fatalf("after the unlock: desktop has %s after %d writes, relay has %q", desktop.offer.ID, desktop.writes, c.mustRead(t))
+	}
+}
+
+func TestSyncAsksALockedDesktopLessOften(t *testing.T) {
+	c, desktop, s, _ := syncFixture(t)
+	s.pause = 10 * time.Millisecond
+	var unlocked atomic.Bool
+	var tries atomic.Int32
+	desktop.prepare = func(Offer) error {
+		desktop.locked = !unlocked.Load()
+		tries.Add(1)
+		return nil
+	}
+	want := textOffer(t, "made while locked")
+	c.mustPublish(t, want)
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx, nil) }()
+	time.Sleep(time.Second)
+	if n := tries.Load(); n < 3 || n > 20 { // Without longer pauses it is near 100.
+		t.Errorf("%d tries in a second", n)
+	}
+	unlocked.Store(true)
+	eventually(t, "copy after the unlock", func() bool {
+		state := SyncState{}
+		return loadJSON(s.path, &state) == nil && state.Offer == want.ID
+	})
+	stop()
+	if err := <-done; err != nil || desktop.offer.ID != want.ID {
+		t.Fatalf("run() = %v, desktop has %s", err, desktop.offer.ID)
 	}
 }
 
